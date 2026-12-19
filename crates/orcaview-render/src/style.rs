@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
+use glam::Vec3;
 use orcaview_core::{
     query::{is_ligand, is_protein, is_solvent},
-    AtomId, QmmmPartition, Selection, Structure,
+    AtomId, BondOrder, QmmmPartition, Selection, Structure,
 };
 
 use crate::instances::{
@@ -227,23 +228,96 @@ pub fn build_styled_scene(
             b.element.cpk_color()
         };
 
-        bond_instances.push(BondInstance {
-            start: a.position.to_array(),
-            radius: if is_boundary { radius * 1.45 } else { radius },
-            end: mid.to_array(),
-            flags: 0,
-            color: color_a,
-            _pad: 0.0,
-        });
-        bond_instances.push(BondInstance {
-            start: mid.to_array(),
-            radius: if is_boundary { radius * 1.45 } else { radius },
-            end: b.position.to_array(),
-            flags: 0,
-            color: color_b,
-            _pad: 0.0,
-        });
+        let effective_r = if is_boundary { radius * 1.45 } else { radius };
+        let axis = (b.position - a.position).normalize_or_zero();
+
+        // Compute an in-plane perpendicular offset vector for multi-bonds (double/triple/aromatic).
+        let perp = multi_bond_offset_dir(structure, bond.a, bond.b, axis);
+
+        match bond.order {
+            BondOrder::Double => {
+                let r = effective_r * 0.62;
+                let off = perp * (effective_r * 0.85);
+                for sign in [-1.0_f32, 1.0_f32] {
+                    let shift = off * sign;
+                    push_half_bond(&mut bond_instances, a.position + shift, mid + shift, r, color_a);
+                    push_half_bond(&mut bond_instances, mid + shift, b.position + shift, r, color_b);
+                }
+            }
+            BondOrder::Triple => {
+                let r = effective_r * 0.52;
+                let off = perp * (effective_r * 1.15);
+                for sign in [-1.0_f32, 0.0_f32, 1.0_f32] {
+                    let shift = off * sign;
+                    push_half_bond(&mut bond_instances, a.position + shift, mid + shift, r, color_a);
+                    push_half_bond(&mut bond_instances, mid + shift, b.position + shift, r, color_b);
+                }
+            }
+            BondOrder::Aromatic => {
+                let r_main = effective_r * 0.72;
+                let r_pi = effective_r * 0.42;
+                let off = perp * (effective_r * 0.90);
+                push_half_bond(&mut bond_instances, a.position - off * 0.4, mid - off * 0.4, r_main, color_a);
+                push_half_bond(&mut bond_instances, mid - off * 0.4, b.position - off * 0.4, r_main, color_b);
+                push_half_bond(&mut bond_instances, a.position + off, mid + off, r_pi, color_a);
+                push_half_bond(&mut bond_instances, mid + off, b.position + off, r_pi, color_b);
+            }
+            BondOrder::Single | BondOrder::Coordination => {
+                push_half_bond(&mut bond_instances, a.position, mid, effective_r, color_a);
+                push_half_bond(&mut bond_instances, mid, b.position, effective_r, color_b);
+            }
+        }
     }
 
     (atom_instances, bond_instances)
+}
+
+fn push_half_bond(
+    out: &mut Vec<BondInstance>,
+    start: Vec3,
+    end: Vec3,
+    radius: f32,
+    color: [f32; 3],
+) {
+    out.push(BondInstance {
+        start: start.to_array(),
+        radius,
+        end: end.to_array(),
+        flags: 0,
+        color,
+        _pad: 0.0,
+    });
+}
+
+/// Find a unit vector perpendicular to `axis` lying in the local molecular plane
+/// (using neighbors of `a` or `b`) so double/aromatic bonds sit cleanly in-plane.
+fn multi_bond_offset_dir(structure: &Structure, a: AtomId, b: AtomId, axis: Vec3) -> Vec3 {
+    let pa = structure.atom(a).map(|at| at.position).unwrap_or(Vec3::ZERO);
+    for (nid, _) in structure.neighbors_of(a) {
+        if nid == b {
+            continue;
+        }
+        if let Some(pn) = structure.atom(nid).map(|at| at.position) {
+            let v = pn - pa;
+            let in_plane = v - axis * v.dot(axis);
+            if in_plane.length_squared() > 1e-4 {
+                return in_plane.normalize();
+            }
+        }
+    }
+    let pb = structure.atom(b).map(|at| at.position).unwrap_or(Vec3::ZERO);
+    for (nid, _) in structure.neighbors_of(b) {
+        if nid == a {
+            continue;
+        }
+        if let Some(pn) = structure.atom(nid).map(|at| at.position) {
+            let v = pn - pb;
+            let in_plane = v - axis * v.dot(axis);
+            if in_plane.length_squared() > 1e-4 {
+                return in_plane.normalize();
+            }
+        }
+    }
+    let ref_v = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    axis.cross(ref_v).normalize_or_zero()
 }

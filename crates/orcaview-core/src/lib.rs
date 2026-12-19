@@ -2,6 +2,7 @@ pub mod builder;
 pub mod camera;
 pub mod element;
 pub mod geom_edit;
+pub mod geometry_report;
 pub mod io;
 pub mod isosurface;
 pub mod model;
@@ -15,6 +16,10 @@ pub use builder::{add_missing_hydrogens, add_single_atom, attach_fragment, Fragm
 pub use camera::{Ray, TrackballCamera};
 pub use element::Element;
 pub use geom_edit::{GeomEditError, GeomEditKind, GeomEditSession};
+pub use geometry_report::{
+    hill_formula, AngleEntry, AtomValenceRow, BondEntry, DihedralEntry, GeometryReport,
+    PinnedMeasurement,
+};
 pub use io::cube::CubeData;
 pub use io::orca_out::{OrcaFrame, OrcaResult, VibrationalMode};
 pub use isosurface::{extract_isosurface, IsosurfaceMesh};

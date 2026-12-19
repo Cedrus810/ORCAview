@@ -5,9 +5,9 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{Vec2, Vec3};
 use orcaview_core::{
-    camera::pick_atom, io, parse_selection_query, AtomId, BondOrder, EditDelta, Element,
-    FragmentPreset, GeomEditKind, GeomEditSession, Measurement, OrcaJobSpec, QmmmPartition,
-    Selection, SelectionQuery, Structure, TrackballCamera, UndoStack,
+    camera::pick_atom, hill_formula, io, parse_selection_query, AtomId, BondOrder, EditDelta,
+    Element, FragmentPreset, GeomEditKind, GeomEditSession, Measurement, OrcaJobSpec,
+    QmmmPartition, Selection, SelectionQuery, Structure, TrackballCamera, UndoStack,
 };
 use orcaview_render::{
     build_cartoon_mesh, build_styled_scene, default_display_for, AtomInstance, BondInstance,
@@ -15,6 +15,7 @@ use orcaview_render::{
     SceneGpuResources,
 };
 
+use crate::geometry_ui::GeometryInspectorState;
 use crate::input::{GestureAction, PointerGesture, ViewportButton};
 use crate::job_setup::JobSetupTab;
 use crate::render_export::{PendingPngExport, RenderExportSettings};
@@ -133,6 +134,8 @@ pub struct OrcaViewApp {
     pub orca_results: Option<ResultsViewState>,
     pub show_results_panel: bool,
     pub show_builder_panel: bool,
+    pub geometry_inspector: GeometryInspectorState,
+    pub show_geometry_panel: bool,
     pub surface_state: Option<SurfaceViewState>,
     pub show_surface_panel: bool,
     pub render_export: RenderExportSettings,
@@ -280,6 +283,8 @@ impl OrcaViewApp {
             orca_results,
             show_results_panel,
             show_builder_panel: false,
+            geometry_inspector: GeometryInspectorState::default(),
+            show_geometry_panel: false,
             surface_state,
             show_surface_panel,
             render_export,
@@ -339,6 +344,8 @@ impl OrcaViewApp {
             self.show_render_export = false;
         } else if self.show_surface_panel {
             self.show_surface_panel = false;
+        } else if self.show_geometry_panel {
+            self.show_geometry_panel = false;
         } else if self.show_builder_panel {
             self.show_builder_panel = false;
         } else if self.show_results_panel {
@@ -488,6 +495,10 @@ impl OrcaViewApp {
                     }
                 });
                 ui.menu_button("Tools", |ui| {
+                    if ui.button("几何测量与键数统计...").clicked() {
+                        self.show_geometry_panel = true;
+                        ui.close_menu();
+                    }
                     let _ = ui.button("Clean Geometry");
                 });
                 ui.menu_button("Help", |ui| {
@@ -526,6 +537,9 @@ impl OrcaViewApp {
                 }
                 if ui.button("+H").on_hover_text("一键自动补氢").clicked() {
                     self.auto_add_hydrogens_undoable();
+                }
+                if ui.selectable_label(self.show_geometry_panel, "几何/键数").clicked() {
+                    self.show_geometry_panel = !self.show_geometry_panel;
                 }
                 ui.separator();
                 if ui.selectable_label(self.show_qmmm_panel, "QM/MM").clicked() {
@@ -612,9 +626,11 @@ impl OrcaViewApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!(
-                    "{}   {} atoms   Charge {}   Mult {}",
+                    "{} ({})   {} atoms   {} bonds   Charge {}   Mult {}",
                     self.structure.title,
+                    hill_formula(&self.structure),
                     self.structure.atom_count(),
+                    self.structure.bonds.len(),
                     self.structure.charge,
                     self.structure.multiplicity
                 ));
@@ -848,6 +864,10 @@ impl OrcaViewApp {
                                     self.start_geom_edit(GeomEditKind::Distance { a, b });
                                     close_menu = true;
                                 }
+                                if ui.button("📌 固定距离标注到画布").clicked() {
+                                    self.pin_current_selection_measurement();
+                                    close_menu = true;
+                                }
                                 if ui.button("冻结距离 (ORCA)").clicked() {
                                     self.add_constraint_from_selection();
                                     close_menu = true;
@@ -888,6 +908,10 @@ impl OrcaViewApp {
                                     self.start_geom_edit(GeomEditKind::Angle { a, b, c });
                                     close_menu = true;
                                 }
+                                if ui.button("📌 固定键角标注到画布").clicked() {
+                                    self.pin_current_selection_measurement();
+                                    close_menu = true;
+                                }
                                 if ui.button("冻结键角 (ORCA)").clicked() {
                                     self.add_constraint_from_selection();
                                     close_menu = true;
@@ -908,6 +932,10 @@ impl OrcaViewApp {
                                 }
                                 if ui.button("调整二面角...").clicked() {
                                     self.start_geom_edit(GeomEditKind::Dihedral { a, b, c, d });
+                                    close_menu = true;
+                                }
+                                if ui.button("📌 固定二面角标注到画布").clicked() {
+                                    self.pin_current_selection_measurement();
                                     close_menu = true;
                                 }
                                 if ui.button("冻结二面角 (ORCA)").clicked() {
@@ -1170,7 +1198,7 @@ impl OrcaViewApp {
         }
     }
 
-    fn project_to_screen(&self, world: Vec3, rect: egui::Rect) -> Option<egui::Pos2> {
+    pub(crate) fn project_to_screen(&self, world: Vec3, rect: egui::Rect) -> Option<egui::Pos2> {
         let aspect = rect.width() / rect.height().max(1.0);
         let clip = (self.camera.projection_matrix(aspect) * self.camera.view_matrix())
             .project_point3(world);
@@ -1345,6 +1373,9 @@ impl OrcaViewApp {
                 );
                 ui.painter().add(callback);
 
+                // Draw live pinned 3D measurement overlays (distances, angles, dihedrals).
+                self.draw_pinned_measurement_overlays(ui, rect);
+
                 // Draw ordered selection badges (1..N) over selected atoms.
                 for (idx, &atom_id) in self.selection.ordered().iter().enumerate() {
                     if let Some(atom) = self.structure.atom(atom_id) {
@@ -1401,6 +1432,7 @@ impl eframe::App for OrcaViewApp {
         self.draw_viewport(ctx);
         self.draw_qmmm_panel(ctx);
         self.draw_builder_panel(ctx);
+        self.draw_geometry_panel(ctx);
         self.draw_job_setup_panel(ctx);
         self.draw_results_panel(ctx);
         self.draw_surface_panel(ctx);
