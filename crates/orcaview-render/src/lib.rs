@@ -2,6 +2,7 @@ pub mod cartoon;
 pub mod instances;
 pub mod mesh;
 pub mod png_export;
+pub mod raytracer;
 pub mod renderer;
 pub mod style;
 
@@ -10,6 +11,7 @@ pub use instances::{
     build_atom_instances, build_bond_instances, AtomInstance, BondInstance, CameraUniform,
 };
 pub use png_export::{encode_rgba_png, write_rgba_png};
+pub use raytracer::{raytrace_to_png, raytrace_to_rgba, RaytraceConfig, RaytraceScene};
 pub use renderer::{
     build_isosurface_vertices, BackgroundPreset, IsoVertex, OffscreenTarget, SceneGpuResources,
 };
