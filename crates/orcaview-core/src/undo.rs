@@ -19,6 +19,11 @@ pub enum EditDelta {
         before: QmmmPartition,
         after: QmmmPartition,
     },
+    ReplaceStructure {
+        label: String,
+        before: Structure,
+        after: Structure,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +86,13 @@ fn apply_delta(
         }
         EditDelta::UpdateQmmm { before, after, .. } => {
             *qmmm = if reverse {
+                before.clone()
+            } else {
+                after.clone()
+            };
+        }
+        EditDelta::ReplaceStructure { before, after, .. } => {
+            *structure = if reverse {
                 before.clone()
             } else {
                 after.clone()

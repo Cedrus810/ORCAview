@@ -1,10 +1,62 @@
 use std::path::Path;
+use bytemuck::{Pod, Zeroable};
+use orcaview_core::IsosurfaceMesh;
 use wgpu::util::DeviceExt;
 
 use crate::cartoon::RibbonVertex;
 use crate::instances::{AtomInstance, BondInstance, CameraUniform};
 use crate::mesh::{generate_unit_cylinder, MeshVertex};
 use crate::png_export::write_rgba_png;
+
+/// Vertex for translucent 3D molecular orbital / electron density isosurfaces.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct IsoVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+}
+
+impl IsoVertex {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<IsoVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x4,
+        ],
+    };
+}
+
+/// Merge positive and optional negative isosurface lobes into a single GPU vertex/index buffer.
+pub fn build_isosurface_vertices(
+    positive: Option<&IsosurfaceMesh>,
+    negative: Option<&IsosurfaceMesh>,
+    pos_rgba: [f32; 4],
+    neg_rgba: [f32; 4],
+) -> (Vec<IsoVertex>, Vec<u32>) {
+    let mut verts = Vec::new();
+    let mut idxs = Vec::new();
+
+    for (mesh_opt, color) in [(positive, pos_rgba), (negative, neg_rgba)] {
+        if let Some(m) = mesh_opt {
+            let base = verts.len() as u32;
+            for (&p, &n) in m.positions.iter().zip(m.normals.iter()) {
+                verts.push(IsoVertex {
+                    position: p.to_array(),
+                    normal: n.to_array(),
+                    color,
+                });
+            }
+            for &i in &m.indices {
+                idxs.push(base + i);
+            }
+        }
+    }
+
+    (verts, idxs)
+}
 
 /// Viewport / export background presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +215,7 @@ pub struct SceneGpuResources {
     atom_pipeline: wgpu::RenderPipeline,
     bond_pipeline: wgpu::RenderPipeline,
     ribbon_pipeline: wgpu::RenderPipeline,
+    iso_pipeline: wgpu::RenderPipeline,
 
     atom_instance_buf: wgpu::Buffer,
     atom_instance_cap: usize,
@@ -177,6 +230,12 @@ pub struct SceneGpuResources {
     ribbon_ib: wgpu::Buffer,
     ribbon_ib_cap: usize,
     ribbon_index_count: u32,
+
+    iso_vb: wgpu::Buffer,
+    iso_vb_cap: usize,
+    iso_ib: wgpu::Buffer,
+    iso_ib_cap: usize,
+    iso_index_count: u32,
 
     blit_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
@@ -302,6 +361,19 @@ impl SceneGpuResources {
             None, // double-sided ribbon avoids any torsion seam artifacts
         );
 
+        let iso_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("orcaview_iso_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/isosurface.wgsl").into()),
+        });
+        let iso_pipeline = create_translucent_pipeline(
+            device,
+            "orcaview_iso_pipeline",
+            &scene_layout,
+            &iso_shader,
+            &[IsoVertex::LAYOUT],
+            target_format,
+        );
+
         let initial_cap = 256;
         let atom_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("orcaview_atom_instances"),
@@ -323,6 +395,18 @@ impl SceneGpuResources {
         });
         let ribbon_ib = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("orcaview_ribbon_ib"),
+            size: (initial_cap * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let iso_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("orcaview_iso_vb"),
+            size: (initial_cap * std::mem::size_of::<IsoVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let iso_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("orcaview_iso_ib"),
             size: (initial_cap * std::mem::size_of::<u32>()) as u64,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -405,6 +489,7 @@ impl SceneGpuResources {
             atom_pipeline,
             bond_pipeline,
             ribbon_pipeline,
+            iso_pipeline,
             atom_instance_buf,
             atom_instance_cap: initial_cap,
             atom_count: 0,
@@ -416,6 +501,11 @@ impl SceneGpuResources {
             ribbon_ib,
             ribbon_ib_cap: initial_cap,
             ribbon_index_count: 0,
+            iso_vb,
+            iso_vb_cap: initial_cap,
+            iso_ib,
+            iso_ib_cap: initial_cap,
+            iso_index_count: 0,
             blit_layout,
             blit_sampler,
             blit_pipeline,
@@ -435,6 +525,7 @@ impl SceneGpuResources {
         atoms: Option<&[AtomInstance]>,
         bonds: Option<&[BondInstance]>,
         ribbon: Option<(&[RibbonVertex], &[u32])>,
+        isosurface: Option<(&[IsoVertex], &[u32])>,
     ) {
         let w = width.max(1);
         let h = height.max(1);
@@ -509,6 +600,32 @@ impl SceneGpuResources {
             self.ribbon_index_count = idxs.len() as u32;
         }
 
+        if let Some((verts, idxs)) = isosurface {
+            if verts.len() > self.iso_vb_cap {
+                self.iso_vb_cap = verts.len().next_power_of_two();
+                self.iso_vb = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("orcaview_iso_vb"),
+                    size: (self.iso_vb_cap * std::mem::size_of::<IsoVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if idxs.len() > self.iso_ib_cap {
+                self.iso_ib_cap = idxs.len().next_power_of_two();
+                self.iso_ib = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("orcaview_iso_ib"),
+                    size: (self.iso_ib_cap * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if !verts.is_empty() && !idxs.is_empty() {
+                queue.write_buffer(&self.iso_vb, 0, bytemuck::cast_slice(verts));
+                queue.write_buffer(&self.iso_ib, 0, bytemuck::cast_slice(idxs));
+            }
+            self.iso_index_count = idxs.len() as u32;
+        }
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("orcaview_3d_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -559,6 +676,14 @@ impl SceneGpuResources {
             pass.set_vertex_buffer(0, self.atom_instance_buf.slice(..));
             // 6 vertices (2 triangles) per atom impostor quad.
             pass.draw(0..6, 0..self.atom_count);
+        }
+
+        if self.iso_index_count > 0 {
+            pass.set_pipeline(&self.iso_pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.iso_vb.slice(..));
+            pass.set_index_buffer(self.iso_ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.iso_index_count, 0, 0..1);
         }
     }
 
@@ -712,6 +837,13 @@ impl SceneGpuResources {
                 pass.set_vertex_buffer(0, self.atom_instance_buf.slice(..));
                 pass.draw(0..6, 0..self.atom_count);
             }
+            if self.iso_index_count > 0 {
+                pass.set_pipeline(&self.iso_pipeline);
+                pass.set_bind_group(0, &export_cam_bg, &[]);
+                pass.set_vertex_buffer(0, self.iso_vb.slice(..));
+                pass.set_index_buffer(self.iso_ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.iso_index_count, 0, 0..1);
+            }
         }
 
         encoder.copy_texture_to_buffer(
@@ -814,6 +946,55 @@ fn create_3d_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_translucent_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    buffers: &[wgpu::VertexBufferLayout<'_>],
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers,
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
             depth_compare: wgpu::CompareFunction::Less,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),

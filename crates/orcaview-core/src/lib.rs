@@ -1,7 +1,9 @@
+pub mod builder;
 pub mod camera;
 pub mod element;
 pub mod geom_edit;
 pub mod io;
+pub mod isosurface;
 pub mod model;
 pub mod orca_job;
 pub mod qmmm;
@@ -9,10 +11,13 @@ pub mod query;
 pub mod selection;
 pub mod undo;
 
+pub use builder::{add_missing_hydrogens, add_single_atom, attach_fragment, FragmentPreset};
 pub use camera::{Ray, TrackballCamera};
 pub use element::Element;
 pub use geom_edit::{GeomEditError, GeomEditKind, GeomEditSession};
+pub use io::cube::CubeData;
 pub use io::orca_out::{OrcaFrame, OrcaResult, VibrationalMode};
+pub use isosurface::{extract_isosurface, IsosurfaceMesh};
 pub use model::{
     Atom, AtomId, Bond, BondOrder, BondSource, ResidueKey, SecondaryStructure, Structure,
     StructureVersion,

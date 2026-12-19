@@ -1,8 +1,10 @@
 mod app;
+mod builder_ui;
 mod input;
 mod job_setup;
 mod render_export;
 mod results;
+mod surface_ui;
 
 use app::OrcaViewApp;
 use orcaview_render::SceneGpuResources;

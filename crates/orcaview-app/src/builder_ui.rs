@@ -1,0 +1,224 @@
+use eframe::egui;
+use orcaview_core::{
+    add_missing_hydrogens, add_single_atom, attach_fragment, AtomId, BondOrder, EditDelta, Element,
+    FragmentPreset,
+};
+
+use crate::app::OrcaViewApp;
+
+impl OrcaViewApp {
+    /// Delete the given atoms with full Undo/Redo support.
+    pub fn delete_atoms_undoable(&mut self, ids: &[AtomId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let before = self.structure.clone();
+        let removed = self.structure.remove_atoms(ids);
+        if removed > 0 {
+            let after = self.structure.clone();
+            self.undo.push(EditDelta::ReplaceStructure {
+                label: format!("删除 {removed} 个原子"),
+                before,
+                after,
+            });
+            for &id in ids {
+                self.qmmm.qm_atoms.remove(&id);
+                self.qmmm.active_atoms.remove(&id);
+            }
+            self.selection.clear();
+            self.instances_dirty = true;
+            self.status_hint = format!("已删除 {removed} 个原子 (Ctrl+Z 可撤销)");
+        }
+    }
+
+    /// Auto-add missing hydrogens to selected atoms (or whole molecule if nothing selected).
+    pub fn auto_add_hydrogens_undoable(&mut self) {
+        let before = self.structure.clone();
+        let subset = if self.selection.is_empty() {
+            None
+        } else {
+            Some(self.selection.ordered().to_vec())
+        };
+        let added = add_missing_hydrogens(&mut self.structure, subset.as_deref());
+        if added > 0 {
+            let after = self.structure.clone();
+            self.undo.push(EditDelta::ReplaceStructure {
+                label: format!("自动补氢 (+{added} H)"),
+                before,
+                after,
+            });
+            self.instances_dirty = true;
+            self.status_hint = format!("已自动补全 {added} 个氢原子");
+        } else {
+            self.status_hint = "所选范围无需补氢（价态已饱和）".into();
+        }
+    }
+
+    /// Attach a functional group or ring fragment to the first selected atom (or freely if none).
+    pub fn attach_fragment_undoable(&mut self, preset: FragmentPreset) {
+        let before = self.structure.clone();
+        let target = self.selection.ordered().first().copied();
+        let created = attach_fragment(&mut self.structure, target, preset);
+        if !created.is_empty() {
+            let after = self.structure.clone();
+            self.undo.push(EditDelta::ReplaceStructure {
+                label: format!("添加片段 {}", preset.label()),
+                before,
+                after,
+            });
+            if before.atom_count() == 0 {
+                self.camera.frame_structure(&self.structure);
+            }
+            self.selection.clear();
+            self.instances_dirty = true;
+            self.status_hint = format!("已添加 {} ({} 原子)", preset.label(), created.len());
+        }
+    }
+
+    /// Add a single atom freely or bonded to the selected atom.
+    pub fn add_element_undoable(&mut self, element: Element) {
+        let before = self.structure.clone();
+        let target = self.selection.ordered().first().copied();
+        let new_id = add_single_atom(&mut self.structure, target, element);
+        let after = self.structure.clone();
+        self.undo.push(EditDelta::ReplaceStructure {
+            label: format!("添加原子 {}", element.symbol()),
+            before,
+            after,
+        });
+        if before.atom_count() == 0 {
+            self.camera.frame_structure(&self.structure);
+        }
+        self.selection.select_single(new_id);
+        self.instances_dirty = true;
+        self.status_hint = format!("已添加 {}", element.symbol());
+    }
+
+    /// Set bond order (or remove bond if `order = None`) between the two selected atoms.
+    pub fn edit_bond_between_selected(&mut self, order: Option<BondOrder>) {
+        let &[a, b] = self.selection.ordered() else {
+            return;
+        };
+        let before = self.structure.clone();
+        let changed = match order {
+            Some(ord) => self.structure.set_or_add_bond(a, b, ord),
+            None => self.structure.remove_bond(a, b),
+        };
+        if changed {
+            let after = self.structure.clone();
+            let label = match order {
+                Some(ord) => format!("设置键级 {ord:?}"),
+                None => "断开化学键".into(),
+            };
+            self.undo.push(EditDelta::ReplaceStructure {
+                label: label.clone(),
+                before,
+                after,
+            });
+            self.instances_dirty = true;
+            self.status_hint = label;
+        }
+    }
+
+    pub fn draw_builder_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_builder_panel {
+            return;
+        }
+
+        let mut open = self.show_builder_panel;
+        egui::Window::new("分子建模 (Builder)")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                let target_hint = match self.selection.ordered() {
+                    [] => "未选原子：点击将在画布放置新分子/片段".to_string(),
+                    &[a] => {
+                        if let Some(atom) = self.structure.atom(a) {
+                            let idx = self.structure.orca_index(a).unwrap_or(0);
+                            if atom.element == Element::H {
+                                format!("已选 H #{idx}：接片段将替换该氢并沿键方向生长")
+                            } else {
+                                format!("已选 {} #{idx}：将沿空余配位方向延伸连接", atom.element.symbol())
+                            }
+                        } else {
+                            String::new()
+                        }
+                    }
+                    many => format!("已选 {} 个原子", many.len()),
+                };
+                ui.small(target_hint);
+                ui.separator();
+
+                ui.label(egui::RichText::new("添加元素").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for el in [
+                        Element::C,
+                        Element::N,
+                        Element::O,
+                        Element::H,
+                        Element::S,
+                        Element::P,
+                        Element::F,
+                        Element::CL,
+                        Element::BR,
+                        Element::FE,
+                        Element::ZN,
+                    ] {
+                        if ui.button(el.symbol()).clicked() {
+                            self.add_element_undoable(el);
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.label(egui::RichText::new("官能团与环系片段").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for &preset in FragmentPreset::ALL {
+                        if ui.button(preset.label()).clicked() {
+                            self.attach_fragment_undoable(preset);
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.label(egui::RichText::new("拓扑与补氢").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("一键补氢 (+H)").clicked() {
+                        self.auto_add_hydrogens_undoable();
+                    }
+                    if ui
+                        .add_enabled(!self.selection.is_empty(), egui::Button::new("删除选中 (Del)"))
+                        .clicked()
+                    {
+                        let ids = self.selection.ordered().to_vec();
+                        self.delete_atoms_undoable(&ids);
+                    }
+                });
+
+                if self.selection.len() == 2 {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("双原子成键:");
+                        if ui.small_button("单键").clicked() {
+                            self.edit_bond_between_selected(Some(BondOrder::Single));
+                        }
+                        if ui.small_button("双键").clicked() {
+                            self.edit_bond_between_selected(Some(BondOrder::Double));
+                        }
+                        if ui.small_button("三键").clicked() {
+                            self.edit_bond_between_selected(Some(BondOrder::Triple));
+                        }
+                        if ui.small_button("芳香键").clicked() {
+                            self.edit_bond_between_selected(Some(BondOrder::Aromatic));
+                        }
+                        if ui.small_button("断键").clicked() {
+                            self.edit_bond_between_selected(None);
+                        }
+                    });
+                }
+            });
+
+        self.show_builder_panel = open;
+    }
+}

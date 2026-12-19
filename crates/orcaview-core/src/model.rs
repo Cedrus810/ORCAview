@@ -163,6 +163,79 @@ impl Structure {
         }
     }
 
+    /// Delete one or more atoms by stable ID, cleaning up incident bonds and rebuilding the index map.
+    pub fn remove_atoms(&mut self, ids: &[AtomId]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let remove_set: std::collections::HashSet<AtomId> = ids.iter().copied().collect();
+        let before = self.atoms.len();
+        self.atoms.retain(|a| !remove_set.contains(&a.id));
+        let removed = before - self.atoms.len();
+        if removed > 0 {
+            self.bonds
+                .retain(|b| !remove_set.contains(&b.a) && !remove_set.contains(&b.b));
+            self.index_by_id.clear();
+            for (idx, atom) in self.atoms.iter().enumerate() {
+                self.index_by_id.insert(atom.id, idx);
+            }
+            self.bump_version();
+        }
+        removed
+    }
+
+    /// Add a user-confirmed bond or update the order of an existing bond between `a` and `b`.
+    pub fn set_or_add_bond(&mut self, a: AtomId, b: AtomId, order: BondOrder) -> bool {
+        if a == b || self.atom(a).is_none() || self.atom(b).is_none() {
+            return false;
+        }
+        for bond in &mut self.bonds {
+            if (bond.a == a && bond.b == b) || (bond.a == b && bond.b == a) {
+                bond.order = order;
+                bond.source = BondSource::UserConfirmed;
+                self.bump_version();
+                return true;
+            }
+        }
+        self.bonds.push(Bond {
+            a,
+            b,
+            order,
+            source: BondSource::UserConfirmed,
+        });
+        self.bump_version();
+        true
+    }
+
+    /// Remove any bond connecting `a` and `b`.
+    pub fn remove_bond(&mut self, a: AtomId, b: AtomId) -> bool {
+        let before = self.bonds.len();
+        self.bonds
+            .retain(|bond| !((bond.a == a && bond.b == b) || (bond.a == b && bond.b == a)));
+        if self.bonds.len() != before {
+            self.bump_version();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return all bonded neighbor `(AtomId, BondOrder)` pairs for `id`.
+    pub fn neighbors_of(&self, id: AtomId) -> Vec<(AtomId, BondOrder)> {
+        self.bonds
+            .iter()
+            .filter_map(|b| {
+                if b.a == id {
+                    Some((b.b, b.order))
+                } else if b.b == id {
+                    Some((b.a, b.order))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub fn centroid(&self) -> Vec3 {
         if self.atoms.is_empty() {
             return Vec3::ZERO;

@@ -5,19 +5,21 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{Vec2, Vec3};
 use orcaview_core::{
-    camera::pick_atom, io, parse_selection_query, AtomId, EditDelta, Element, GeomEditKind,
-    GeomEditSession, Measurement, OrcaJobSpec, QmmmPartition, Selection, SelectionQuery, Structure,
-    TrackballCamera, UndoStack,
+    camera::pick_atom, io, parse_selection_query, AtomId, BondOrder, EditDelta, Element,
+    FragmentPreset, GeomEditKind, GeomEditSession, Measurement, OrcaJobSpec, QmmmPartition,
+    Selection, SelectionQuery, Structure, TrackballCamera, UndoStack,
 };
 use orcaview_render::{
     build_cartoon_mesh, build_styled_scene, default_display_for, AtomInstance, BondInstance,
-    CameraUniform, DisplaySettings, QmmmViewScope, RenderPreset, RibbonVertex, SceneGpuResources,
+    CameraUniform, DisplaySettings, IsoVertex, QmmmViewScope, RenderPreset, RibbonVertex,
+    SceneGpuResources,
 };
 
 use crate::input::{GestureAction, PointerGesture, ViewportButton};
 use crate::job_setup::JobSetupTab;
 use crate::render_export::{PendingPngExport, RenderExportSettings};
 use crate::results::{ResultsTab, ResultsViewState};
+use crate::surface_ui::SurfaceViewState;
 
 struct ViewportRenderCallback {
     width: u32,
@@ -27,6 +29,7 @@ struct ViewportRenderCallback {
     atoms: Option<Vec<AtomInstance>>,
     bonds: Option<Vec<BondInstance>>,
     ribbon: Option<(Vec<RibbonVertex>, Vec<u32>)>,
+    isosurface: Option<(Vec<IsoVertex>, Vec<u32>)>,
     pending_export: Option<PendingPngExport>,
 }
 
@@ -44,6 +47,10 @@ impl egui_wgpu::CallbackTrait for ViewportRenderCallback {
                 .ribbon
                 .as_ref()
                 .map(|(v, i)| (v.as_slice(), i.as_slice()));
+            let iso_ref = self
+                .isosurface
+                .as_ref()
+                .map(|(v, i)| (v.as_slice(), i.as_slice()));
             gpu.prepare_and_render(
                 device,
                 queue,
@@ -55,6 +62,7 @@ impl egui_wgpu::CallbackTrait for ViewportRenderCallback {
                 self.atoms.as_deref(),
                 self.bonds.as_deref(),
                 ribbon_ref,
+                iso_ref,
             );
             if let Some(exp) = &self.pending_export {
                 let res = gpu
@@ -124,6 +132,9 @@ pub struct OrcaViewApp {
     pub job_export_dir: String,
     pub orca_results: Option<ResultsViewState>,
     pub show_results_panel: bool,
+    pub show_builder_panel: bool,
+    pub surface_state: Option<SurfaceViewState>,
+    pub show_surface_panel: bool,
     pub render_export: RenderExportSettings,
     pub show_render_export: bool,
     pub pending_png_export: Option<PendingPngExport>,
@@ -146,6 +157,8 @@ impl OrcaViewApp {
         let mut orca_job = OrcaJobSpec::default();
         let mut orca_results: Option<ResultsViewState> = None;
         let mut show_results_panel = false;
+        let mut surface_state: Option<SurfaceViewState> = None;
+        let mut show_surface_panel = false;
         let mut render_export = RenderExportSettings::default();
 
         if let Some(path) = initial_path {
@@ -205,6 +218,21 @@ impl OrcaViewApp {
                             status_hint = format!("ORCA 轨迹解析失败: {err}");
                         }
                     }
+                } else if lower.ends_with(".cube") || lower.ends_with(".cub") {
+                    match io::cube::parse_cube(&content, &path) {
+                        Ok(cube) => {
+                            structure = cube.structure.clone();
+                            status_hint = format!(
+                                "已载入 Cube 轨道/密度 {path} ({}×{}×{})",
+                                cube.dims[0], cube.dims[1], cube.dims[2]
+                            );
+                            surface_state = Some(SurfaceViewState::from_cube(cube));
+                            show_surface_panel = true;
+                        }
+                        Err(err) => {
+                            status_hint = format!("Cube 解析失败: {err}");
+                        }
+                    }
                 } else {
                     let parsed = if lower.ends_with(".cif") || lower.ends_with(".mmcif") {
                         io::mmcif::parse_mmcif(&content, &path)
@@ -251,6 +279,9 @@ impl OrcaViewApp {
             job_export_dir: "./orca_jobs".into(),
             orca_results,
             show_results_panel,
+            show_builder_panel: false,
+            surface_state,
+            show_surface_panel,
             render_export,
             show_render_export: false,
             pending_png_export: None,
@@ -306,6 +337,10 @@ impl OrcaViewApp {
             self.cancel_geom_edit();
         } else if self.show_render_export {
             self.show_render_export = false;
+        } else if self.show_surface_panel {
+            self.show_surface_panel = false;
+        } else if self.show_builder_panel {
+            self.show_builder_panel = false;
         } else if self.show_results_panel {
             self.stop_vibration_animation();
             self.show_results_panel = false;
@@ -329,6 +364,15 @@ impl OrcaViewApp {
         if self.geom_edit.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.commit_geom_edit();
         }
+        if !self.selection.is_empty()
+            && ctx.input(|i| {
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
+            })
+        {
+            self.cancel_geom_edit();
+            let ids = self.selection.ordered().to_vec();
+            self.delete_atoms_undoable(&ids);
+        }
         let cmd_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let shift = ctx.input(|i| i.modifiers.shift);
         if cmd_z {
@@ -347,6 +391,12 @@ impl OrcaViewApp {
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    if ui.button("新建空白画布").clicked() {
+                        *self = Self::new(None);
+                        self.show_builder_panel = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("Load Sample: Butane (.xyz)").clicked() {
                         *self = Self::new(Some("samples/butane.xyz".into()));
                         ui.close_menu();
@@ -362,6 +412,10 @@ impl OrcaViewApp {
                     ui.separator();
                     if ui.button("Load Sample: Butane Opt+Freq (.out)").clicked() {
                         *self = Self::new(Some("samples/butane_opt_freq.out".into()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Load Sample: H₂O HOMO Orbital (.cube)").clicked() {
+                        *self = Self::new(Some("samples/h2o_homo.cube".into()));
                         ui.close_menu();
                     }
                     ui.separator();
@@ -428,7 +482,10 @@ impl OrcaViewApp {
                         }
                         ui.close_menu();
                     }
-                    let _ = ui.button("Orbitals (M5)");
+                    if ui.button("Orbitals / Surfaces (.cube)...").clicked() {
+                        self.show_surface_panel = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("Tools", |ui| {
                     let _ = ui.button("Clean Geometry");
@@ -464,6 +521,13 @@ impl OrcaViewApp {
                     self.instances_dirty = true;
                 }
                 ui.separator();
+                if ui.selectable_label(self.show_builder_panel, "建模").clicked() {
+                    self.show_builder_panel = !self.show_builder_panel;
+                }
+                if ui.button("+H").on_hover_text("一键自动补氢").clicked() {
+                    self.auto_add_hydrogens_undoable();
+                }
+                ui.separator();
                 if ui.selectable_label(self.show_qmmm_panel, "QM/MM").clicked() {
                     self.show_qmmm_panel = !self.show_qmmm_panel;
                 }
@@ -475,6 +539,9 @@ impl OrcaViewApp {
                     if !self.show_results_panel {
                         self.stop_vibration_animation();
                     }
+                }
+                if ui.selectable_label(self.show_surface_panel, "轨道/Cube").clicked() {
+                    self.show_surface_panel = !self.show_surface_panel;
                 }
                 if ui.selectable_label(self.show_render_export, "渲染/导出PNG").clicked() {
                     self.show_render_export = !self.show_render_export;
@@ -756,6 +823,18 @@ impl OrcaViewApp {
                                         self.add_constraint_from_selection();
                                         close_menu = true;
                                     }
+                                    ui.menu_button("连接/替换片段", |ui| {
+                                        for &preset in FragmentPreset::ALL {
+                                            if ui.button(preset.label()).clicked() {
+                                                self.attach_fragment_undoable(preset);
+                                                close_menu = true;
+                                            }
+                                        }
+                                    });
+                                    if ui.button("删除原子").clicked() {
+                                        self.delete_atoms_undoable(&[a]);
+                                        close_menu = true;
+                                    }
                                 }
                             }
                             &[a, b] => {
@@ -777,6 +856,24 @@ impl OrcaViewApp {
                                     self.add_scan_from_selection();
                                     close_menu = true;
                                 }
+                                ui.menu_button("成键 / 改键级", |ui| {
+                                    if ui.button("单键").clicked() {
+                                        self.edit_bond_between_selected(Some(BondOrder::Single));
+                                        close_menu = true;
+                                    }
+                                    if ui.button("双键").clicked() {
+                                        self.edit_bond_between_selected(Some(BondOrder::Double));
+                                        close_menu = true;
+                                    }
+                                    if ui.button("三键").clicked() {
+                                        self.edit_bond_between_selected(Some(BondOrder::Triple));
+                                        close_menu = true;
+                                    }
+                                    if ui.button("断键").clicked() {
+                                        self.edit_bond_between_selected(None);
+                                        close_menu = true;
+                                    }
+                                });
                             }
                             &[a, b, c] => {
                                 if let Some(Measurement::AngleDegrees(ang)) =
@@ -1205,7 +1302,7 @@ impl OrcaViewApp {
                 let phys_h = (rect.height() * ppp).round().max(1.0) as u32;
                 let aspect = rect.width() / rect.height().max(1.0);
 
-                let (atoms, bonds, ribbon) = if self.instances_dirty {
+                let (atoms, bonds, ribbon, isosurface) = if self.instances_dirty {
                     self.instances_dirty = false;
                     let preview_set: Option<HashSet<AtomId>> = if let Some(s) = &self.geom_edit {
                         Some(s.movable_atoms.iter().copied().collect())
@@ -1223,9 +1320,13 @@ impl OrcaViewApp {
                         &self.display,
                     );
                     let r = build_cartoon_mesh(&self.structure, &self.display);
-                    (Some(a), Some(b), Some(r))
+                    let iso = match &self.surface_state {
+                        Some(surf) => Some((surf.cached_verts.clone(), surf.cached_indices.clone())),
+                        None => Some((Vec::new(), Vec::new())),
+                    };
+                    (Some(a), Some(b), Some(r), iso)
                 } else {
-                    (None, None, None)
+                    (None, None, None, None)
                 };
 
                 let callback = egui_wgpu::Callback::new_paint_callback(
@@ -1238,6 +1339,7 @@ impl OrcaViewApp {
                         atoms,
                         bonds,
                         ribbon,
+                        isosurface,
                         pending_export: self.pending_png_export.take(),
                     },
                 );
@@ -1298,8 +1400,10 @@ impl eframe::App for OrcaViewApp {
         self.draw_status_bar(ctx);
         self.draw_viewport(ctx);
         self.draw_qmmm_panel(ctx);
+        self.draw_builder_panel(ctx);
         self.draw_job_setup_panel(ctx);
         self.draw_results_panel(ctx);
+        self.draw_surface_panel(ctx);
         self.draw_render_export_panel(ctx);
         self.draw_geom_edit_panel(ctx);
         self.draw_context_menu(ctx);
