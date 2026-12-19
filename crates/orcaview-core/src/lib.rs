@@ -7,6 +7,7 @@ pub mod io;
 pub mod isosurface;
 pub mod model;
 pub mod orca_job;
+pub mod project;
 pub mod qmmm;
 pub mod query;
 pub mod selection;
@@ -21,6 +22,7 @@ pub use geometry_report::{
     PinnedMeasurement,
 };
 pub use io::cube::CubeData;
+pub use io::orca_inp::ParsedOrcaInput;
 pub use io::orca_out::{OrcaFrame, OrcaResult, VibrationalMode};
 pub use isosurface::{extract_isosurface, IsosurfaceMesh};
 pub use model::{
@@ -30,6 +32,9 @@ pub use model::{
 pub use orca_job::{
     CoordMode, DispersionModel, GeomConstraint, IssueSeverity, OrcaGrid, OrcaJobSpec, OrcaSolvation,
     OrcaTaskType, OrcaValidationIssue, RiApprox, ScanCoordinate, ScanTarget,
+};
+pub use project::{
+    format_export_loss_warning, CameraSnapshot, ProjectFile, PROJECT_SCHEMA_VERSION,
 };
 pub use qmmm::{BoundaryBond, QmmmCheckIssue, QmmmPartition};
 pub use query::{parse_selection_query, SelectionQuery};

@@ -160,6 +160,43 @@ fn slice_trim(s: &str, start: usize, end: usize) -> &str {
     }
 }
 
+/// Serialize a `Structure` to fixed-column PDB format, preserving chain IDs, residue numbers,
+/// insertion codes, atom names, altLoc, occupancy, and B-factor.
+pub fn write_pdb(structure: &Structure) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("TITLE     {}\n", structure.title));
+    for (idx, atom) in structure.atoms().iter().enumerate() {
+        let serial = (idx + 1).min(99999);
+        let record = if atom.is_hetatm { "HETATM" } else { "ATOM  " };
+        let name_field = if atom.name.len() >= 4 {
+            format!("{:<4}", &atom.name[..4])
+        } else {
+            format!(" {:<3}", atom.name)
+        };
+        let alt = atom.alt_loc.unwrap_or(' ');
+        let (res_name, chain_char, res_seq, ins_code) = match &atom.residue {
+            Some(r) => (
+                r.res_name.as_str(),
+                r.chain_id.chars().next().unwrap_or('A'),
+                r.res_seq,
+                r.ins_code.unwrap_or(' '),
+            ),
+            None => ("MOL", 'A', 1, ' '),
+        };
+        out.push_str(&format!(
+            "{record}{serial:>5} {name_field}{alt}{res_name:>3} {chain_char}{res_seq:>4}{ins_code}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}\n",
+            atom.position.x,
+            atom.position.y,
+            atom.position.z,
+            atom.occupancy,
+            atom.temp_factor,
+            atom.element.symbol()
+        ));
+    }
+    out.push_str("END\n");
+    out
+}
+
 fn slice_char(s: &str, idx: usize) -> Option<char> {
     s.as_bytes()
         .get(idx)

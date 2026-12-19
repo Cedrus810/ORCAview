@@ -147,6 +147,73 @@ pub fn parse_mol2(input: &str) -> Result<Structure, IoError> {
     Ok(structure)
 }
 
+/// Serialize a `Structure` to Tripos MOL2 format, preserving explicit bond orders.
+pub fn write_mol2(structure: &Structure) -> String {
+    let mut out = String::new();
+    let title = if structure.title.trim().is_empty() {
+        "ORCAview_Molecule"
+    } else {
+        structure.title.trim()
+    };
+    out.push_str("@<TRIPOS>MOLECULE\n");
+    out.push_str(&format!("{title}\n"));
+    out.push_str(&format!(
+        " {} {} 0 0 0\n",
+        structure.atom_count(),
+        structure.bonds.len()
+    ));
+    out.push_str("SMALL\nUSER_CHARGES\n\n");
+
+    out.push_str("@<TRIPOS>ATOM\n");
+    for (idx, atom) in structure.atoms().iter().enumerate() {
+        let (res_seq, res_name) = match &atom.residue {
+            Some(r) => (r.res_seq, r.res_name.as_str()),
+            None => (1, "MOL"),
+        };
+        let atom_name = if atom.name.trim().is_empty() {
+            format!("{}{}", atom.element.symbol(), idx + 1)
+        } else {
+            atom.name.trim().to_string()
+        };
+        out.push_str(&format!(
+            "{:>7} {:<8} {:>10.4} {:>10.4} {:>10.4} {:<6} {:>4} {:<6} {:>8.4}\n",
+            idx + 1,
+            atom_name,
+            atom.position.x,
+            atom.position.y,
+            atom.position.z,
+            atom.element.symbol(),
+            res_seq,
+            res_name,
+            atom.temp_factor
+        ));
+    }
+
+    out.push_str("@<TRIPOS>BOND\n");
+    for (b_idx, bond) in structure.bonds.iter().enumerate() {
+        let (Some(ia), Some(ib)) = (structure.orca_index(bond.a), structure.orca_index(bond.b))
+        else {
+            continue;
+        };
+        let order_str = match bond.order {
+            BondOrder::Single => "1",
+            BondOrder::Double => "2",
+            BondOrder::Triple => "3",
+            BondOrder::Aromatic => "ar",
+            BondOrder::Coordination => "nc",
+        };
+        out.push_str(&format!(
+            "{:>6} {:>5} {:>5} {}\n",
+            b_idx + 1,
+            ia + 1,
+            ib + 1,
+            order_str
+        ));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

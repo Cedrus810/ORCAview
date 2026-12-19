@@ -15,6 +15,7 @@ use orcaview_render::{
     SceneGpuResources,
 };
 
+use crate::file_io::{FileIoState, PendingFileAction};
 use crate::geometry_ui::GeometryInspectorState;
 use crate::input::{GestureAction, PointerGesture, ViewportButton};
 use crate::job_setup::JobSetupTab;
@@ -136,6 +137,7 @@ pub struct OrcaViewApp {
     pub show_builder_panel: bool,
     pub geometry_inspector: GeometryInspectorState,
     pub show_geometry_panel: bool,
+    pub file_io: FileIoState,
     pub surface_state: Option<SurfaceViewState>,
     pub show_surface_panel: bool,
     pub render_export: RenderExportSettings,
@@ -163,6 +165,12 @@ impl OrcaViewApp {
         let mut surface_state: Option<SurfaceViewState> = None;
         let mut show_surface_panel = false;
         let mut render_export = RenderExportSettings::default();
+        let mut file_io = FileIoState::default();
+        if let Some(ref p) = initial_path {
+            file_io.current_path = Some(p.clone());
+            file_io.save_path_input = p.clone();
+            file_io.record_recent(p);
+        }
 
         if let Some(path) = initial_path {
             if let Some(stem) = std::path::Path::new(&path)
@@ -263,6 +271,8 @@ impl OrcaViewApp {
         camera.frame_structure(&structure);
         let display = default_display_for(&structure);
 
+        file_io.saved_version = structure.version;
+
         Self {
             structure,
             selection: Selection::default(),
@@ -285,6 +295,7 @@ impl OrcaViewApp {
             show_builder_panel: false,
             geometry_inspector: GeometryInspectorState::default(),
             show_geometry_panel: false,
+            file_io,
             surface_state,
             show_surface_panel,
             render_export,
@@ -380,6 +391,18 @@ impl OrcaViewApp {
             let ids = self.selection.ordered().to_vec();
             self.delete_atoms_undoable(&ids);
         }
+        let cmd_s = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+        if cmd_s {
+            if ctx.input(|i| i.modifiers.shift) {
+                self.file_io.show_save_as_dialog = true;
+            } else {
+                self.save_current_or_prompt();
+            }
+        }
+        let cmd_o = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+        if cmd_o {
+            self.file_io.show_open_dialog = true;
+        }
         let cmd_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let shift = ctx.input(|i| i.modifiers.shift);
         if cmd_z {
@@ -399,30 +422,64 @@ impl OrcaViewApp {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("新建空白画布").clicked() {
-                        *self = Self::new(None);
-                        self.show_builder_panel = true;
+                        self.request_file_action(PendingFileAction::NewBlank);
                         ui.close_menu();
                     }
+                    if ui.button("打开文件 / 项目... (Ctrl+O)").clicked() {
+                        self.file_io.show_open_dialog = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("保存 (Ctrl+S)").clicked() {
+                        self.save_current_or_prompt();
+                        ui.close_menu();
+                    }
+                    if ui.button("另存为... (Ctrl+Shift+S)").clicked() {
+                        self.file_io.show_save_as_dialog = true;
+                        ui.close_menu();
+                    }
+                    let recents = self.file_io.recent_files.clone();
+                    ui.menu_button("最近打开", |ui| {
+                        if recents.is_empty() {
+                            ui.label("暂无记录");
+                        } else {
+                            for p in recents {
+                                if ui.button(&p).clicked() {
+                                    self.request_file_action(PendingFileAction::OpenPath(p));
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui.button("Load Sample: Butane (.xyz)").clicked() {
-                        *self = Self::new(Some("samples/butane.xyz".into()));
+                        self.request_file_action(PendingFileAction::OpenPath(
+                            "samples/butane.xyz".into(),
+                        ));
                         ui.close_menu();
                     }
                     if ui.button("Load Sample: Helix Pocket (.pdb)").clicked() {
-                        *self = Self::new(Some("samples/helix_pocket.pdb".into()));
+                        self.request_file_action(PendingFileAction::OpenPath(
+                            "samples/helix_pocket.pdb".into(),
+                        ));
                         ui.close_menu();
                     }
                     if ui.button("Load Sample: Mini Pocket (.pdb)").clicked() {
-                        *self = Self::new(Some("samples/mini_pocket.pdb".into()));
+                        self.request_file_action(PendingFileAction::OpenPath(
+                            "samples/mini_pocket.pdb".into(),
+                        ));
                         ui.close_menu();
                     }
                     ui.separator();
                     if ui.button("Load Sample: Butane Opt+Freq (.out)").clicked() {
-                        *self = Self::new(Some("samples/butane_opt_freq.out".into()));
+                        self.request_file_action(PendingFileAction::OpenPath(
+                            "samples/butane_opt_freq.out".into(),
+                        ));
                         ui.close_menu();
                     }
                     if ui.button("Load Sample: H₂O HOMO Orbital (.cube)").clicked() {
-                        *self = Self::new(Some("samples/h2o_homo.cube".into()));
+                        self.request_file_action(PendingFileAction::OpenPath(
+                            "samples/h2o_homo.cube".into(),
+                        ));
                         ui.close_menu();
                     }
                     ui.separator();
@@ -625,8 +682,9 @@ impl OrcaViewApp {
     fn draw_status_bar(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                let dirty_mark = if self.has_unsaved_changes() { "*" } else { "" };
                 ui.label(format!(
-                    "{} ({})   {} atoms   {} bonds   Charge {}   Mult {}",
+                    "{}{dirty_mark} ({})   {} atoms   {} bonds   Charge {}   Mult {}",
                     self.structure.title,
                     hill_formula(&self.structure),
                     self.structure.atom_count(),
@@ -1423,7 +1481,7 @@ impl eframe::App for OrcaViewApp {
                 .collect()
         });
         if let Some(path) = dropped.into_iter().next() {
-            *self = Self::new(Some(path));
+            self.request_file_action(PendingFileAction::OpenPath(path));
         }
 
         self.draw_menu_bar(ctx);
@@ -1438,6 +1496,7 @@ impl eframe::App for OrcaViewApp {
         self.draw_surface_panel(ctx);
         self.draw_render_export_panel(ctx);
         self.draw_geom_edit_panel(ctx);
+        self.draw_file_dialogs(ctx);
         self.draw_context_menu(ctx);
     }
 }

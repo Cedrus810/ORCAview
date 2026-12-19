@@ -1,6 +1,7 @@
 pub mod cube;
 pub mod mmcif;
 pub mod mol2;
+pub mod orca_inp;
 pub mod orca_out;
 pub mod pdb;
 pub mod xyz;

@@ -1,7 +1,7 @@
 # ORCAview
 
 轻量级原生桌面分子编辑器、蛋白 QM/MM 分区工具与 ORCA 结果查看器。
-设计规格见 [DESIGN.md](DESIGN.md)。
+查看 [产品设计](DESIGN.md) · [开发待办与验收清单](TODO.md)
 
 > **当前状态**：架构骨架（Skeleton）已搭建完成。因在无 Rust 编译器的临时环境生成，首次迁移到开发机后请先执行 `cargo check` 与单元测试，按实际工具链版本微调 `eframe`/`wgpu` 胶水层。
 

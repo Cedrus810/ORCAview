@@ -1,5 +1,6 @@
 mod app;
 mod builder_ui;
+mod file_io;
 mod geometry_ui;
 mod input;
 mod job_setup;
