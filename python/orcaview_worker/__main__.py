@@ -5,20 +5,85 @@ All diagnostics MUST go to stderr so stdout stays strictly framed.
 
 from __future__ import annotations
 
+import importlib
 import platform
+import shutil
 import sys
 from typing import Any
 
 from .protocol import read_frame, write_frame
 
 
-def _detect_opi_version() -> str | None:
+def _detect_pkg_version(module_name: str) -> str | None:
     try:
-        import opi  # type: ignore
-
-        return getattr(opi, "__version__", "unknown")
+        mod = importlib.import_module(module_name)
+        return str(getattr(mod, "__version__", "installed"))
     except Exception:
         return None
+
+
+def _detect_environment() -> dict[str, Any]:
+    orca_path = shutil.which("orca")
+    xtb_path = shutil.which("xtb")
+    opi_ver = _detect_pkg_version("opi")
+    rdkit_ver = _detect_pkg_version("rdkit")
+    return {
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "orca_path": orca_path,
+        "xtb_path": xtb_path,
+        "opi_version": opi_ver,
+        "rdkit_version": rdkit_ver,
+        "capabilities": {
+            "opi_input": opi_ver is not None,
+            "local_orca": orca_path is not None,
+            "rdkit_clean": rdkit_ver is not None,
+            "xtb_clean": xtb_path is not None,
+        },
+    }
+
+
+def _build_orca_input_text(req: dict[str, Any]) -> tuple[str, str]:
+    """Build ORCA `.inp` via OPI when installed, otherwise fall back to deterministic template."""
+    method = str(req.get("method", "r2SCAN-3c")).strip()
+    basis = str(req.get("basis", "")).strip()
+    charge = int(req.get("charge", 0))
+    mult = int(req.get("multiplicity", 1))
+    qm_indices = req.get("qm_indices", [])
+    active_indices = req.get("active_indices", [])
+    orcaff = req.get("orcaff_filename")
+
+    # Prefer OPI BlockQmmm if OPI is installed in the worker environment.
+    try:
+        from opi.input.blocks.block_qmmm import BlockQmmm  # type: ignore
+
+        if qm_indices:
+            blk = BlockQmmm(
+                qmatoms=list(qm_indices),
+                activeatoms=list(active_indices) if active_indices else None,
+                orcafffilename=orcaff,
+            )
+            qmmm_text = str(blk).strip()
+            lines = [f"! QMMM {method} {basis}".strip(), qmmm_text, f"* xyz {charge} {mult}", "  # coordinates", "*"]
+            return "\n".join(lines) + "\n", "opi"
+    except Exception:
+        pass
+
+    lines = [f"! {method} {basis}".strip()]
+    if qm_indices:
+        qm_str = " ".join(str(i) for i in qm_indices)
+        act_str = " ".join(str(i) for i in active_indices)
+        lines.append("%qmmm")
+        if orcaff:
+            lines.append(f'  ORCAFFFilename "{orcaff}"')
+        lines.append(f"  QMAtoms {{{qm_str}}} end")
+        if active_indices:
+            lines.append(f"  ActiveAtoms {{{act_str}}} end")
+        lines.append("end")
+    lines.append(f"* xyz {charge} {mult}")
+    lines.append("  # coordinates inserted by host/OPI")
+    lines.append("*")
+    return "\n".join(lines) + "\n", "builtin_fallback"
 
 
 def handle_request(req: dict[str, Any], _binary: bytes) -> tuple[dict[str, Any], bytes]:
@@ -30,39 +95,25 @@ def handle_request(req: dict[str, Any], _binary: bytes) -> tuple[dict[str, Any],
             "status": "pong",
             "job_id": job_id,
             "python_version": platform.python_version(),
-            "opi_version": _detect_opi_version(),
+            "opi_version": _detect_pkg_version("opi"),
+        }, b""
+
+    if op == "detect_env":
+        env = _detect_environment()
+        return {
+            "status": "env_info",
+            "job_id": job_id,
+            **env,
         }, b""
 
     if op == "build_orca_input":
-        # TODO(M3): build via OPI `Input` and `BlockQmmm` when OPI is installed.
-        method = req.get("method", "r2SCAN-3c")
-        basis = req.get("basis", "")
-        charge = req.get("charge", 0)
-        mult = req.get("multiplicity", 1)
-        qm_indices = req.get("qm_indices", [])
-        active_indices = req.get("active_indices", [])
-        orcaff = req.get("orcaff_filename")
-
-        lines = [f"! {method} {basis}".strip()]
-        if qm_indices:
-            qm_str = " ".join(str(i) for i in qm_indices)
-            act_str = " ".join(str(i) for i in active_indices)
-            lines.append("%qmmm")
-            if orcaff:
-                lines.append(f'  ORCAFFFilename "{orcaff}"')
-            lines.append(f"  QMAtoms {{{qm_str}}} end")
-            if active_indices:
-                lines.append(f"  ActiveAtoms {{{act_str}}} end")
-            lines.append("end")
-        lines.append(f"* xyz {charge} {mult}")
-        lines.append("  # coordinates inserted by host/OPI")
-        lines.append("*")
-
+        input_text, backend = _build_orca_input_text(req)
         return {
             "status": "orca_input_ready",
             "job_id": job_id,
             "structure_version": req.get("structure_version", 0),
-            "input_text": "\n".join(lines) + "\n",
+            "backend": backend,
+            "input_text": input_text,
         }, b""
 
     return {

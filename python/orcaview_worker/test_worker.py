@@ -46,6 +46,13 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("QMAtoms {0 1 2} end", resp["input_text"])
         self.assertIn('ORCAFFFilename "pocket.ORCAFF.prms"', resp["input_text"])
 
+    def test_detect_env(self) -> None:
+        resp, payload = handle_request({"op": "detect_env", "job_id": 3}, b"")
+        self.assertEqual(resp["status"], "env_info")
+        self.assertEqual(payload, b"")
+        self.assertIn("python_version", resp)
+        self.assertIn("capabilities", resp)
+
 
 if __name__ == "__main__":
     unittest.main()

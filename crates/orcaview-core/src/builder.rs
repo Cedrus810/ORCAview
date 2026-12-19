@@ -395,6 +395,107 @@ fn any_perpendicular(v: Vec3) -> Vec3 {
     v.cross(ref_v).normalize_or_zero()
 }
 
+/// Translate the given atoms (or all atoms if `ids` is empty) by `delta` in Angstroms.
+pub fn translate_atoms(structure: &mut Structure, ids: &[AtomId], delta: Vec3) -> Vec<(AtomId, Vec3, Vec3)> {
+    let targets: Vec<AtomId> = if ids.is_empty() {
+        structure.atoms().iter().map(|a| a.id).collect()
+    } else {
+        ids.to_vec()
+    };
+    let mut moves = Vec::with_capacity(targets.len());
+    for id in targets {
+        if let Some(old_pos) = structure.atom(id).map(|a| a.position) {
+            let new_pos = old_pos + delta;
+            structure.set_position(id, new_pos);
+            moves.push((id, old_pos, new_pos));
+        }
+    }
+    moves
+}
+
+/// Rotate the given atoms (or all atoms if `ids` is empty) around their centroid by `angle_deg`
+/// around `axis` (normalized).
+pub fn rotate_atoms_around_centroid(
+    structure: &mut Structure,
+    ids: &[AtomId],
+    axis: Vec3,
+    angle_deg: f32,
+) -> Vec<(AtomId, Vec3, Vec3)> {
+    let targets: Vec<AtomId> = if ids.is_empty() {
+        structure.atoms().iter().map(|a| a.id).collect()
+    } else {
+        ids.to_vec()
+    };
+    if targets.is_empty() || axis.length_squared() < 1e-8 {
+        return Vec::new();
+    }
+    let mut sum = Vec3::ZERO;
+    let mut count = 0.0_f32;
+    for &id in &targets {
+        if let Some(a) = structure.atom(id) {
+            sum += a.position;
+            count += 1.0;
+        }
+    }
+    if count < 1.0 {
+        return Vec::new();
+    }
+    let center = sum / count;
+    let q = Quat::from_axis_angle(axis.normalize(), angle_deg.to_radians());
+
+    let mut moves = Vec::with_capacity(targets.len());
+    for id in targets {
+        if let Some(old_pos) = structure.atom(id).map(|a| a.position) {
+            let new_pos = center + q * (old_pos - center);
+            structure.set_position(id, new_pos);
+            moves.push((id, old_pos, new_pos));
+        }
+    }
+    moves
+}
+
+/// Mirror (invert chirality of) the given atoms across a plane passing through their centroid
+/// with normal `plane_normal` (e.g. `Vec3::X`, `Vec3::Y`, or `Vec3::Z`).
+pub fn mirror_atoms(
+    structure: &mut Structure,
+    ids: &[AtomId],
+    plane_normal: Vec3,
+) -> Vec<(AtomId, Vec3, Vec3)> {
+    let targets: Vec<AtomId> = if ids.is_empty() {
+        structure.atoms().iter().map(|a| a.id).collect()
+    } else {
+        ids.to_vec()
+    };
+    if targets.is_empty() || plane_normal.length_squared() < 1e-8 {
+        return Vec::new();
+    }
+    let n = plane_normal.normalize();
+    let mut sum = Vec3::ZERO;
+    let mut count = 0.0_f32;
+    for &id in &targets {
+        if let Some(a) = structure.atom(id) {
+            sum += a.position;
+            count += 1.0;
+        }
+    }
+    if count < 1.0 {
+        return Vec::new();
+    }
+    let center = sum / count;
+
+    let mut moves = Vec::with_capacity(targets.len());
+    for id in targets {
+        if let Some(old_pos) = structure.atom(id).map(|a| a.position) {
+            let rel = old_pos - center;
+            let reflected = rel - 2.0 * rel.dot(n) * n;
+            let new_pos = center + reflected;
+            structure.set_position(id, new_pos);
+            moves.push((id, old_pos, new_pos));
+        }
+    }
+    moves
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

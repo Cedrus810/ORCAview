@@ -30,6 +30,15 @@ impl VibrationalMode {
     }
 }
 
+/// Excited-state absorption peak parsed from ORCA TDDFT output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UvVisPeak {
+    pub state: usize,
+    pub energy_ev: f64,
+    pub wavelength_nm: f64,
+    pub osc_strength: f64,
+}
+
 /// Thermochemical energy breakdown parsed from ORCA frequency jobs (in Hartree).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThermochemistrySummary {
@@ -47,6 +56,7 @@ pub struct OrcaResult {
     pub optimization_converged: bool,
     pub frames: Vec<OrcaFrame>,
     pub vibrations: Vec<VibrationalMode>,
+    pub uv_vis_peaks: Vec<UvVisPeak>,
     pub mulliken_charges: Vec<f64>,
     pub loewdin_charges: Vec<f64>,
     /// Mayer bond orders `(atom_idx_a, atom_idx_b, bond_order)`.
@@ -84,6 +94,7 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
     let mut mulliken_charges: Vec<f64> = Vec::new();
     let mut loewdin_charges: Vec<f64> = Vec::new();
     let mut mayer_bonds: Vec<(usize, usize, f64)> = Vec::new();
+    let mut uv_vis_peaks: Vec<UvVisPeak> = Vec::new();
     let mut dipole_debye: Option<f64> = None;
     let mut thermo = ThermochemistrySummary::default();
 
@@ -372,6 +383,66 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
             thermo.gibbs_free_energy_eh = parse_eh_value(trimmed);
         }
 
+        // 10. TDDFT UV-Vis Absorption Spectrum (supports both ORCA 5 & ORCA 6 column layouts)
+        if trimmed == "ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS" {
+            uv_vis_peaks.clear();
+            i += 1;
+            let mut in_table = false;
+            while i < lines.len() {
+                let ul = lines[i].trim();
+                if ul.starts_with("---") {
+                    in_table = true;
+                    i += 1;
+                    continue;
+                }
+                if in_table && ul.is_empty() {
+                    if !uv_vis_peaks.is_empty() {
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if in_table {
+                    let cols: Vec<&str> = ul.split_whitespace().collect();
+                    // ORCA 6: `0-1A -> 1-1A   4.123  33254.2  300.7  0.1234 ...`
+                    // ORCA 5: `1  33254.2  300.7  0.1234 ...`
+                    if cols.len() >= 4 {
+                        if let Ok(state_num) = cols[0].parse::<usize>() {
+                            // ORCA 5 layout: state, cm-1, nm, fosc
+                            if let (Ok(cm1), Ok(nm), Ok(fosc)) = (
+                                cols[1].parse::<f64>(),
+                                cols[2].parse::<f64>(),
+                                cols[3].parse::<f64>(),
+                            ) {
+                                uv_vis_peaks.push(UvVisPeak {
+                                    state: state_num,
+                                    energy_ev: cm1 / 8065.544,
+                                    wavelength_nm: nm,
+                                    osc_strength: fosc,
+                                });
+                            }
+                        } else if cols.len() >= 7 && cols[1] == "->" {
+                            // ORCA 6 layout: `0-1A -> 1-1A  eV  cm-1  nm  fosc`
+                            if let (Ok(ev), Ok(nm), Ok(fosc)) = (
+                                cols[3].parse::<f64>(),
+                                cols[5].parse::<f64>(),
+                                cols[6].parse::<f64>(),
+                            ) {
+                                uv_vis_peaks.push(UvVisPeak {
+                                    state: uv_vis_peaks.len() + 1,
+                                    energy_ev: ev,
+                                    wavelength_nm: nm,
+                                    osc_strength: fosc,
+                                });
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+
         i += 1;
     }
 
@@ -435,6 +506,7 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
         optimization_converged,
         frames,
         vibrations,
+        uv_vis_peaks,
         mulliken_charges,
         loewdin_charges,
         mayer_bonds,
@@ -537,6 +609,7 @@ pub fn parse_orca_trj_xyz(input: &str, title: &str) -> Result<OrcaResult, IoErro
         optimization_converged: false,
         frames,
         vibrations: Vec::new(),
+        uv_vis_peaks: Vec::new(),
         mulliken_charges: Vec::new(),
         loewdin_charges: Vec::new(),
         mayer_bonds: Vec::new(),

@@ -13,7 +13,10 @@ pub mod query;
 pub mod selection;
 pub mod undo;
 
-pub use builder::{add_missing_hydrogens, add_single_atom, attach_fragment, FragmentPreset};
+pub use builder::{
+    add_missing_hydrogens, add_single_atom, attach_fragment, mirror_atoms,
+    rotate_atoms_around_centroid, translate_atoms, FragmentPreset,
+};
 pub use camera::{Ray, TrackballCamera};
 pub use element::Element;
 pub use geom_edit::{GeomEditError, GeomEditKind, GeomEditSession};
@@ -23,7 +26,7 @@ pub use geometry_report::{
 };
 pub use io::cube::CubeData;
 pub use io::orca_inp::ParsedOrcaInput;
-pub use io::orca_out::{OrcaFrame, OrcaResult, ThermochemistrySummary, VibrationalMode};
+pub use io::orca_out::{OrcaFrame, OrcaResult, ThermochemistrySummary, UvVisPeak, VibrationalMode};
 pub use isosurface::{extract_isosurface, IsosurfaceMesh};
 pub use model::{
     Atom, AtomId, Bond, BondOrder, BondSource, ResidueKey, SecondaryStructure, Structure,

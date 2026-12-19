@@ -348,9 +348,16 @@ impl OrcaViewApp {
                             });
 
                             ui.separator();
+                            // Lorentzian-broadened IR spectrum preview (4000 -> 0 cm^-1)
+                            draw_ir_spectrum(
+                                ui,
+                                &res_state.result.vibrations,
+                                res_state.selected_mode,
+                            );
+                            ui.add_space(4.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("orca_freq_table_scroll")
-                                .max_height(240.0)
+                                .max_height(180.0)
                                 .show(ui, |ui| {
                                     for (i, mode) in res_state.result.vibrations.iter().enumerate()
                                     {
@@ -474,6 +481,29 @@ impl OrcaViewApp {
                                 .show(ui, |ui| {
                                     for &(ia, ib, bo) in &res_state.result.mayer_bonds {
                                         ui.monospace(format!("  #{ia} — #{ib}   BO = {bo:.4}"));
+                                    }
+                                });
+                        }
+
+                        if !res_state.result.uv_vis_peaks.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "UV-Vis / TDDFT 吸收光谱 ({} 激发态)",
+                                    res_state.result.uv_vis_peaks.len()
+                                ))
+                                .strong(),
+                            );
+                            draw_uv_vis_spectrum(ui, &res_state.result.uv_vis_peaks);
+                            egui::ScrollArea::vertical()
+                                .id_salt("orca_uvvis_scroll")
+                                .max_height(90.0)
+                                .show(ui, |ui| {
+                                    for p in &res_state.result.uv_vis_peaks {
+                                        ui.monospace(format!(
+                                            "  S{:<2}  {:>6.1} nm  ({:.2} eV)   f = {:.4}",
+                                            p.state, p.wavelength_nm, p.energy_ev, p.osc_strength
+                                        ));
                                     }
                                 });
                         }
@@ -670,4 +700,148 @@ fn draw_energy_curve(
     }
 
     None
+}
+
+/// Lorentzian-broadened IR stick & curve spectrum (classic 4000 -> 0 cm^-1 reversed x-axis).
+fn draw_ir_spectrum(
+    ui: &mut egui::Ui,
+    modes: &[orcaview_core::VibrationalMode],
+    selected_mode: Option<usize>,
+) {
+    let desired = egui::vec2(ui.available_width().max(260.0), 110.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(24, 28, 34));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+    );
+
+    let plot = rect.shrink2(egui::vec2(10.0, 14.0));
+    let x_max = 4000.0_f64;
+    let gamma = 35.0_f64;
+    let n_bins = 160usize;
+    let mut curve = vec![0.0_f64; n_bins];
+    for (b, y_out) in curve.iter_mut().enumerate() {
+        // Reversed IR convention: left = 4000 cm^-1, right = 0 cm^-1
+        let wn = x_max * (1.0 - b as f64 / (n_bins - 1) as f64);
+        let mut sum = 0.0;
+        for m in modes {
+            if m.frequency_cm1 <= 0.0 {
+                continue;
+            }
+            let inten = m.ir_intensity.unwrap_or(1.0).max(0.0);
+            let dw = wn - m.frequency_cm1;
+            sum += inten * (gamma * gamma) / (dw * dw + gamma * gamma);
+        }
+        *y_out = sum;
+    }
+    let y_max = curve.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+
+    let pts: Vec<egui::Pos2> = curve
+        .iter()
+        .enumerate()
+        .map(|(b, &v)| {
+            let x = plot.left() + (b as f32 / (n_bins - 1) as f32) * plot.width();
+            let y = plot.bottom() - ((v / y_max) as f32) * plot.height();
+            egui::pos2(x, y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        pts,
+        egui::Stroke::new(1.5, egui::Color32::from_rgb(100, 210, 255)),
+    ));
+
+    // Stick markers (highlight selected mode in gold)
+    for (i, m) in modes.iter().enumerate() {
+        if m.frequency_cm1 <= 0.0 || m.frequency_cm1 > x_max {
+            continue;
+        }
+        let frac = (1.0 - m.frequency_cm1 / x_max) as f32;
+        let x = plot.left() + frac * plot.width();
+        let h = ((m.ir_intensity.unwrap_or(1.0) / y_max).clamp(0.05, 1.0) as f32) * plot.height();
+        let is_sel = selected_mode == Some(i);
+        let col = if is_sel {
+            egui::Color32::from_rgb(255, 205, 50)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(150, 200, 255, 110)
+        };
+        painter.line_segment(
+            [egui::pos2(x, plot.bottom()), egui::pos2(x, plot.bottom() - h)],
+            egui::Stroke::new(if is_sel { 2.2 } else { 1.0 }, col),
+        );
+    }
+
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 3.0),
+        egui::Align2::LEFT_TOP,
+        "IR Spectrum (4000 → 0 cm⁻¹)",
+        egui::FontId::proportional(10.0),
+        egui::Color32::from_rgb(160, 170, 185),
+    );
+}
+
+/// Gaussian-broadened UV-Vis absorption spectrum (wavelength in nm).
+fn draw_uv_vis_spectrum(ui: &mut egui::Ui, peaks: &[orcaview_core::UvVisPeak]) {
+    let desired = egui::vec2(ui.available_width().max(260.0), 110.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(24, 28, 34));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+    );
+
+    let plot = rect.shrink2(egui::vec2(10.0, 14.0));
+    let wl_min = peaks
+        .iter()
+        .map(|p| p.wavelength_nm)
+        .fold(f64::INFINITY, f64::min)
+        .min(200.0)
+        - 40.0;
+    let wl_max = peaks
+        .iter()
+        .map(|p| p.wavelength_nm)
+        .fold(0.0_f64, f64::max)
+        .max(500.0)
+        + 40.0;
+    let span = (wl_max - wl_min).max(50.0);
+    let sigma = 18.0_f64;
+
+    let n_bins = 160usize;
+    let mut curve = vec![0.0_f64; n_bins];
+    for (b, y_out) in curve.iter_mut().enumerate() {
+        let wl = wl_min + (b as f64 / (n_bins - 1) as f64) * span;
+        let mut sum = 0.0;
+        for p in peaks {
+            let d = (wl - p.wavelength_nm) / sigma;
+            sum += p.osc_strength * (-0.5 * d * d).exp();
+        }
+        *y_out = sum;
+    }
+    let y_max = curve.iter().copied().fold(0.0_f64, f64::max).max(0.01);
+
+    let pts: Vec<egui::Pos2> = curve
+        .iter()
+        .enumerate()
+        .map(|(b, &v)| {
+            let x = plot.left() + (b as f32 / (n_bins - 1) as f32) * plot.width();
+            let y = plot.bottom() - ((v / y_max) as f32) * plot.height();
+            egui::pos2(x, y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        pts,
+        egui::Stroke::new(1.6, egui::Color32::from_rgb(220, 130, 255)),
+    ));
+
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 3.0),
+        egui::Align2::LEFT_TOP,
+        format!("UV-Vis ({:.0} – {:.0} nm)", wl_min.max(0.0), wl_max),
+        egui::FontId::proportional(10.0),
+        egui::Color32::from_rgb(160, 170, 185),
+    );
 }

@@ -1,6 +1,8 @@
 use eframe::egui;
+use glam::Vec3;
 use orcaview_core::{
-    add_missing_hydrogens, add_single_atom, attach_fragment, AtomId, BondOrder, EditDelta, Element,
+    add_missing_hydrogens, add_single_atom, attach_fragment, mirror_atoms,
+    rotate_atoms_around_centroid, translate_atoms, AtomId, BondOrder, EditDelta, Element,
     FragmentPreset,
 };
 
@@ -217,6 +219,77 @@ impl OrcaViewApp {
                         }
                     });
                 }
+
+                ui.separator();
+                let scope_lbl = if self.selection.is_empty() {
+                    "整体分子变换"
+                } else {
+                    "已选片段变换"
+                };
+                ui.label(egui::RichText::new(scope_lbl).strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("旋转:");
+                    for (lbl, axis, deg) in [
+                        ("X+15°", Vec3::X, 15.0_f32),
+                        ("Y+15°", Vec3::Y, 15.0_f32),
+                        ("Z+15°", Vec3::Z, 15.0_f32),
+                        ("Z+90°", Vec3::Z, 90.0_f32),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            let ids = self.selection.ordered().to_vec();
+                            let moves =
+                                rotate_atoms_around_centroid(&mut self.structure, &ids, axis, deg);
+                            if !moves.is_empty() {
+                                self.undo.push(EditDelta::MoveAtoms {
+                                    label: format!("旋转 {lbl}"),
+                                    moves,
+                                });
+                                self.instances_dirty = true;
+                            }
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("平移 (0.5Å):");
+                    for (lbl, delta) in [
+                        ("+X", Vec3::new(0.5, 0.0, 0.0)),
+                        ("-X", Vec3::new(-0.5, 0.0, 0.0)),
+                        ("+Y", Vec3::new(0.0, 0.5, 0.0)),
+                        ("-Y", Vec3::new(0.0, -0.5, 0.0)),
+                        ("+Z", Vec3::new(0.0, 0.0, 0.5)),
+                        ("-Z", Vec3::new(0.0, 0.0, -0.5)),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            let ids = self.selection.ordered().to_vec();
+                            let moves = translate_atoms(&mut self.structure, &ids, delta);
+                            if !moves.is_empty() {
+                                self.undo.push(EditDelta::MoveAtoms {
+                                    label: format!("平移 {lbl}"),
+                                    moves,
+                                });
+                                self.instances_dirty = true;
+                            }
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("镜像 / 手性翻转:");
+                    for (lbl, normal) in [("X 平面", Vec3::X), ("Y 平面", Vec3::Y), ("Z 平面", Vec3::Z)]
+                    {
+                        if ui.small_button(lbl).clicked() {
+                            let ids = self.selection.ordered().to_vec();
+                            let moves = mirror_atoms(&mut self.structure, &ids, normal);
+                            if !moves.is_empty() {
+                                self.undo.push(EditDelta::MoveAtoms {
+                                    label: format!("镜像翻转 ({lbl})"),
+                                    moves,
+                                });
+                                self.instances_dirty = true;
+                                self.status_hint = format!("已完成 {lbl} 镜像/手性翻转");
+                            }
+                        }
+                    }
+                });
             });
 
         self.show_builder_panel = open;
