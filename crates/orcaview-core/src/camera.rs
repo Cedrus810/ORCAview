@@ -18,6 +18,7 @@ pub struct TrackballCamera {
     pub fov_y_radians: f32,
     pub near: f32,
     pub far: f32,
+    pub orthographic: bool,
 }
 
 impl Default for TrackballCamera {
@@ -29,6 +30,7 @@ impl Default for TrackballCamera {
             fov_y_radians: 40.0_f32.to_radians(),
             near: 0.1,
             far: 500.0,
+            orthographic: false,
         }
     }
 }
@@ -45,7 +47,14 @@ impl TrackballCamera {
     }
 
     pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_rh(self.fov_y_radians, aspect.max(0.01), self.near, self.far)
+        let aspect = aspect.max(0.01);
+        if self.orthographic {
+            let half_h = self.distance * (self.fov_y_radians * 0.5).tan();
+            let half_w = half_h * aspect;
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, -self.far, self.far)
+        } else {
+            Mat4::perspective_rh(self.fov_y_radians, aspect, self.near, self.far)
+        }
     }
 
     /// Rotate around camera-local X/Y axes from pixel delta (normalized by viewport height).
@@ -101,8 +110,13 @@ impl TrackballCamera {
 
         let near = inv_vp.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
         let far = inv_vp.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        let origin = if self.orthographic {
+            near
+        } else {
+            self.eye_position()
+        };
         Ray {
-            origin: self.eye_position(),
+            origin,
             direction: (far - near).normalize_or_zero(),
         }
     }

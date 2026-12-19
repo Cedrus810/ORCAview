@@ -14,6 +14,8 @@ pub struct CameraSnapshot {
     pub distance: f32,
     pub orientation: [f32; 4],
     pub fov_y_radians: f32,
+    #[serde(default)]
+    pub orthographic: bool,
 }
 
 impl From<&TrackballCamera> for CameraSnapshot {
@@ -23,6 +25,7 @@ impl From<&TrackballCamera> for CameraSnapshot {
             distance: c.distance,
             orientation: c.orientation.to_array(),
             fov_y_radians: c.fov_y_radians,
+            orthographic: c.orthographic,
         }
     }
 }
@@ -34,6 +37,7 @@ impl CameraSnapshot {
         cam.distance = self.distance.max(0.5);
         cam.orientation = Quat::from_array(self.orientation).normalize();
         cam.fov_y_radians = self.fov_y_radians.clamp(0.1, 2.5);
+        cam.orthographic = self.orthographic;
         cam
     }
 }

@@ -30,6 +30,15 @@ impl VibrationalMode {
     }
 }
 
+/// Thermochemical energy breakdown parsed from ORCA frequency jobs (in Hartree).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThermochemistrySummary {
+    pub zero_point_energy_eh: Option<f64>,
+    pub thermal_energy_eh: Option<f64>,
+    pub enthalpy_eh: Option<f64>,
+    pub gibbs_free_energy_eh: Option<f64>,
+}
+
 /// Parsed ORCA calculation result (supports complete, in-progress, or interrupted outputs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrcaResult {
@@ -38,6 +47,12 @@ pub struct OrcaResult {
     pub optimization_converged: bool,
     pub frames: Vec<OrcaFrame>,
     pub vibrations: Vec<VibrationalMode>,
+    pub mulliken_charges: Vec<f64>,
+    pub loewdin_charges: Vec<f64>,
+    /// Mayer bond orders `(atom_idx_a, atom_idx_b, bond_order)`.
+    pub mayer_bonds: Vec<(usize, usize, f64)>,
+    pub dipole_debye: Option<f64>,
+    pub thermochemistry: Option<ThermochemistrySummary>,
     pub missing_items: Vec<String>,
 }
 
@@ -66,6 +81,11 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
         std::collections::HashMap::new();
     let mut normal_mode_cols: std::collections::BTreeMap<usize, Vec<f32>> =
         std::collections::BTreeMap::new();
+    let mut mulliken_charges: Vec<f64> = Vec::new();
+    let mut loewdin_charges: Vec<f64> = Vec::new();
+    let mut mayer_bonds: Vec<(usize, usize, f64)> = Vec::new();
+    let mut dipole_debye: Option<f64> = None;
+    let mut thermo = ThermochemistrySummary::default();
 
     let mut i = 0;
     while i < lines.len() {
@@ -260,6 +280,98 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
             continue;
         }
 
+        // 6. Mulliken / Loewdin atomic charges
+        if trimmed == "MULLIKEN ATOMIC CHARGES" || trimmed == "LOEWDIN ATOMIC CHARGES" {
+            let is_mulliken = trimmed.starts_with("MULLIKEN");
+            let target = if is_mulliken {
+                &mut mulliken_charges
+            } else {
+                &mut loewdin_charges
+            };
+            target.clear();
+            i += 1;
+            while i < lines.len() {
+                let cl = lines[i].trim();
+                if cl.starts_with("Sum of atomic") || cl.is_empty() && !target.is_empty() {
+                    break;
+                }
+                if let Some((lhs, rhs)) = cl.split_once(':') {
+                    let has_idx = lhs
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .is_some();
+                    if has_idx {
+                        if let Some(val) = rhs.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                            target.push(val);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 7. Mayer bond orders (`B( 0-C , 1-C ) : 1.0123`)
+        if trimmed.starts_with("Mayer bond orders larger than") {
+            mayer_bonds.clear();
+            i += 1;
+            while i < lines.len() {
+                let ml = lines[i].trim();
+                if ml.is_empty() || !ml.contains("B(") {
+                    break;
+                }
+                for segment in ml.split("B(").skip(1) {
+                    if let Some((pair_part, val_part)) = segment.split_once(':') {
+                        let pair_clean = pair_part.trim_end_matches(|c: char| c == ')' || c.is_whitespace());
+                        if let Some((a_part, b_part)) = pair_clean.split_once(',') {
+                            let ia = a_part
+                                .trim()
+                                .split('-')
+                                .next()
+                                .and_then(|s| s.trim().parse::<usize>().ok());
+                            let ib = b_part
+                                .trim()
+                                .split('-')
+                                .next()
+                                .and_then(|s| s.trim().parse::<usize>().ok());
+                            let bo = val_part
+                                .split_whitespace()
+                                .next()
+                                .and_then(|s| s.parse::<f64>().ok());
+                            if let (Some(a), Some(b), Some(v)) = (ia, ib, bo) {
+                                mayer_bonds.push((a, b, v));
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 8. Dipole moment (Debye)
+        if trimmed.starts_with("Magnitude (Debye)") {
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                if let Some(v) = rhs.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                    dipole_debye = Some(v);
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 9. Thermochemistry summary lines
+        if trimmed.starts_with("Zero point energy") {
+            thermo.zero_point_energy_eh = parse_eh_value(trimmed);
+        } else if trimmed.starts_with("Total thermal energy") {
+            thermo.thermal_energy_eh = parse_eh_value(trimmed);
+        } else if trimmed.starts_with("Total Enthalpy") {
+            thermo.enthalpy_eh = parse_eh_value(trimmed);
+        } else if trimmed.starts_with("Final Gibbs free energy") {
+            thermo.gibbs_free_energy_eh = parse_eh_value(trimmed);
+        }
+
         i += 1;
     }
 
@@ -312,14 +424,37 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
         missing_items.push("未检测到 FINAL SINGLE POINT ENERGY 能量记录".into());
     }
 
+    let has_thermo = thermo.zero_point_energy_eh.is_some()
+        || thermo.thermal_energy_eh.is_some()
+        || thermo.enthalpy_eh.is_some()
+        || thermo.gibbs_free_energy_eh.is_some();
+
     Ok(OrcaResult {
         title: title.to_string(),
         terminated_normally,
         optimization_converged,
         frames,
         vibrations,
+        mulliken_charges,
+        loewdin_charges,
+        mayer_bonds,
+        dipole_debye,
+        thermochemistry: if has_thermo { Some(thermo) } else { None },
         missing_items,
     })
+}
+
+fn parse_eh_value(line: &str) -> Option<f64> {
+    // Handles `Final Gibbs free energy ... -158.123456 Eh`
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    for (idx, &t) in tokens.iter().enumerate() {
+        if t.eq_ignore_ascii_case("Eh") && idx > 0 {
+            if let Ok(v) = tokens[idx - 1].parse::<f64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// Parse an ORCA multi-frame trajectory XYZ file (e.g. `job_trj.xyz` or scan trajectory).
@@ -402,6 +537,11 @@ pub fn parse_orca_trj_xyz(input: &str, title: &str) -> Result<OrcaResult, IoErro
         optimization_converged: false,
         frames,
         vibrations: Vec::new(),
+        mulliken_charges: Vec::new(),
+        loewdin_charges: Vec::new(),
+        mayer_bonds: Vec::new(),
+        dipole_debye: None,
+        thermochemistry: None,
         missing_items: Vec::new(),
     })
 }

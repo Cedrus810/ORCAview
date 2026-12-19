@@ -4,6 +4,7 @@ mod file_io;
 mod geometry_ui;
 mod input;
 mod job_setup;
+mod protein_ui;
 mod render_export;
 mod results;
 mod surface_ui;

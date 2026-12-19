@@ -584,6 +584,9 @@ pub fn raytrace_to_rgba(
     let up = right.cross(forward).normalize_or_zero();
     let half_h = (camera.fov_y_radians * 0.5).tan();
     let half_w = half_h * aspect;
+    let ortho = camera.orthographic;
+    let ortho_half_h = camera.distance * half_h;
+    let ortho_half_w = ortho_half_h * aspect;
 
     // Camera-attached studio key & fill lights (PyMOL / ChimeraX look)
     let key_dir = (right * 0.35 + up * 0.55 - forward * 0.75).normalize_or_zero();
@@ -627,11 +630,21 @@ pub fn raytrace_to_rgba(
                                 let v = 1.0
                                     - ((y as f32 + (sy as f32 + 0.5) / ssaa as f32) / h as f32)
                                         * 2.0;
-                                let rd = (forward + right * (u * half_w) + up * (v * half_h))
-                                    .normalize_or_zero();
+                                let (ro, rd) = if ortho {
+                                    (
+                                        eye + right * (u * ortho_half_w) + up * (v * ortho_half_h),
+                                        forward,
+                                    )
+                                } else {
+                                    (
+                                        eye,
+                                        (forward + right * (u * half_w) + up * (v * half_h))
+                                            .normalize_or_zero(),
+                                    )
+                                };
 
                                 let (sample_rgba, first_hit) =
-                                    trace_primary(bvh_ref, eye, rd, key_dir, fill_dir, bg, config, x * 73856093 ^ y * 19349663 ^ (sx * 17 + sy));
+                                    trace_primary(bvh_ref, ro, rd, key_dir, fill_dir, bg, config, x * 73856093 ^ y * 19349663 ^ (sx * 17 + sy));
 
                                 acc[0] += sample_rgba[0];
                                 acc[1] += sample_rgba[1];

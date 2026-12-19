@@ -145,4 +145,35 @@ NORMAL MODES
      40       0.000000  -0.280000  -0.100000
      41      -0.380000   0.000000   0.000000
 
+MULLIKEN ATOMIC CHARGES
+-----------------------
+   0 C :   -0.295120
+   1 C :   -0.198450
+   2 C :   -0.198450
+   3 C :   -0.295120
+   4 H :    0.098210
+   5 H :    0.098450
+   6 H :    0.098450
+   7 H :    0.099230
+   8 H :    0.099230
+   9 H :    0.099230
+  10 H :    0.099230
+  11 H :    0.098210
+  12 H :    0.098450
+  13 H :    0.098450
+Sum of atomic charges:   0.0000000
+
+Mayer bond orders larger than 0.1
+B(  0-C ,  1-C ) :   1.0082 B(  1-C ,  2-C ) :   1.0045 B(  2-C ,  3-C ) :   1.0082
+B(  0-C ,  4-H ) :   0.9410 B(  3-C , 11-H ) :   0.9410
+
+DIPOLE MOMENT
+-------------
+Magnitude (Debye)      :      0.00012
+
+Zero point energy                ...      0.13184210 Eh
+Total thermal energy             ...   -158.18391000 Eh
+Total Enthalpy                   ...   -158.18296580 Eh
+Final Gibbs free energy          ...   -158.21842010 Eh
+
                              ****ORCA TERMINATED NORMALLY****

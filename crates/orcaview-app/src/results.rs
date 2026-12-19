@@ -10,6 +10,7 @@ const HARTREE_TO_KCAL: f64 = 627.5094740631;
 pub enum ResultsTab {
     Trajectory,
     Frequencies,
+    Properties,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,7 @@ pub struct ResultsViewState {
     pub vib_phase: f32,
     pub vib_amplitude: f32,
     pub vib_speed: f32,
+    pub show_charge_labels: bool,
     /// Cached equilibrium coordinates of the active frame before applying vibrational displacement.
     pub equilibrium_positions: Vec<Vec3>,
 }
@@ -48,6 +50,7 @@ impl ResultsViewState {
             vib_phase: 0.0,
             vib_amplitude: 0.45,
             vib_speed: 4.5,
+            show_charge_labels: false,
             equilibrium_positions,
         }
     }
@@ -215,6 +218,11 @@ impl OrcaViewApp {
                         ResultsTab::Frequencies,
                         format!("振动频率 ({})", res_state.result.vibrations.len()),
                     );
+                    ui.selectable_value(
+                        &mut res_state.tab,
+                        ResultsTab::Properties,
+                        "电荷 / 键级 / 热力学",
+                    );
                 });
                 ui.separator();
 
@@ -379,6 +387,97 @@ impl OrcaViewApp {
                                 });
                         }
                     }
+                    ResultsTab::Properties => {
+                        if let Some(d) = res_state.result.dipole_debye {
+                            ui.monospace(format!("偶极矩 (Dipole Magnitude): {d:.4} Debye"));
+                        }
+                        if let Some(th) = &res_state.result.thermochemistry {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("热力学能量汇总 (Hartree)").strong());
+                            if let Some(v) = th.zero_point_energy_eh {
+                                ui.monospace(format!("  Zero Point Energy : {v:>14.6} Eh"));
+                            }
+                            if let Some(v) = th.thermal_energy_eh {
+                                ui.monospace(format!("  Thermal Energy    : {v:>14.6} Eh"));
+                            }
+                            if let Some(v) = th.enthalpy_eh {
+                                ui.monospace(format!("  Total Enthalpy    : {v:>14.6} Eh"));
+                            }
+                            if let Some(v) = th.gibbs_free_energy_eh {
+                                ui.monospace(format!("  Gibbs Free Energy : {v:>14.6} Eh"));
+                            }
+                        }
+
+                        ui.separator();
+                        let charges = if !res_state.result.mulliken_charges.is_empty() {
+                            ("Mulliken", &res_state.result.mulliken_charges)
+                        } else {
+                            ("Löwdin", &res_state.result.loewdin_charges)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} 原子电荷 ({})",
+                                    charges.0,
+                                    charges.1.len()
+                                ))
+                                .strong(),
+                            );
+                            if !charges.1.is_empty() {
+                                ui.checkbox(&mut res_state.show_charge_labels, "在 3D 画布标注电荷");
+                            }
+                        });
+                        if charges.1.is_empty() {
+                            ui.small("该输出文件未包含 Mulliken / Löwdin 原子电荷。");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("orca_charges_scroll")
+                                .max_height(130.0)
+                                .show(ui, |ui| {
+                                    for (idx, &q) in charges.1.iter().enumerate() {
+                                        let sym = self
+                                            .structure
+                                            .atoms()
+                                            .get(idx)
+                                            .map(|a| a.element.symbol())
+                                            .unwrap_or("?");
+                                        let color = if q > 0.15 {
+                                            egui::Color32::from_rgb(120, 185, 255)
+                                        } else if q < -0.15 {
+                                            egui::Color32::from_rgb(255, 130, 130)
+                                        } else {
+                                            egui::Color32::LIGHT_GRAY
+                                        };
+                                        ui.colored_label(
+                                            color,
+                                            egui::RichText::new(format!(
+                                                "  #{idx:<3} {sym:<2}   {q:+.4}"
+                                            ))
+                                            .monospace(),
+                                        );
+                                    }
+                                });
+                        }
+
+                        if !res_state.result.mayer_bonds.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Mayer 键级 ({})",
+                                    res_state.result.mayer_bonds.len()
+                                ))
+                                .strong(),
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("orca_mayer_scroll")
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    for &(ia, ib, bo) in &res_state.result.mayer_bonds {
+                                        ui.monospace(format!("  #{ia} — #{ib}   BO = {bo:.4}"));
+                                    }
+                                });
+                        }
+                    }
                 }
             });
 
@@ -404,6 +503,43 @@ impl OrcaViewApp {
             self.orca_results = None;
             self.show_results_panel = false;
             self.status_hint = "已从结果帧分离为独立可编辑结构".into();
+        }
+    }
+
+    /// Draw atomic partial charge labels directly over atoms when toggled in Results.
+    pub fn draw_charge_overlays(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let Some(res_state) = &self.orca_results else {
+            return;
+        };
+        if !res_state.show_charge_labels {
+            return;
+        }
+        let charges = if !res_state.result.mulliken_charges.is_empty() {
+            &res_state.result.mulliken_charges
+        } else {
+            &res_state.result.loewdin_charges
+        };
+        if charges.is_empty() {
+            return;
+        }
+        let painter = ui.painter_at(rect);
+        for (atom, &q) in self.structure.atoms().iter().zip(charges.iter()) {
+            if let Some(pos) = self.project_to_screen(atom.position, rect) {
+                let color = if q > 0.10 {
+                    egui::Color32::from_rgb(120, 195, 255)
+                } else if q < -0.10 {
+                    egui::Color32::from_rgb(255, 130, 130)
+                } else {
+                    egui::Color32::from_rgb(220, 220, 220)
+                };
+                painter.text(
+                    pos + egui::vec2(0.0, 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{q:+.2}"),
+                    egui::FontId::monospace(10.5),
+                    color,
+                );
+            }
         }
     }
 }

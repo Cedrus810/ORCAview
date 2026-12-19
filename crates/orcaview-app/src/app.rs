@@ -19,6 +19,7 @@ use crate::file_io::{FileIoState, PendingFileAction};
 use crate::geometry_ui::GeometryInspectorState;
 use crate::input::{GestureAction, PointerGesture, ViewportButton};
 use crate::job_setup::JobSetupTab;
+use crate::protein_ui::ProteinViewState;
 use crate::render_export::{PendingPngExport, RenderExportSettings};
 use crate::results::{ResultsTab, ResultsViewState};
 use crate::surface_ui::SurfaceViewState;
@@ -157,6 +158,7 @@ pub struct OrcaViewApp {
     pub geometry_inspector: GeometryInspectorState,
     pub show_geometry_panel: bool,
     pub file_io: FileIoState,
+    pub protein_view: ProteinViewState,
     pub surface_state: Option<SurfaceViewState>,
     pub show_surface_panel: bool,
     pub render_export: RenderExportSettings,
@@ -320,6 +322,7 @@ impl OrcaViewApp {
             geometry_inspector: GeometryInspectorState::default(),
             show_geometry_panel: false,
             file_io,
+            protein_view: ProteinViewState::default(),
             surface_state,
             show_surface_panel,
             render_export,
@@ -547,6 +550,31 @@ impl OrcaViewApp {
                         self.camera.frame_structure(&self.structure);
                         ui.close_menu();
                     }
+                    let proj_lbl = if self.camera.orthographic {
+                        "切换为透视投影 (Perspective)"
+                    } else {
+                        "切换为正交投影 (Orthographic)"
+                    };
+                    if ui.button(proj_lbl).clicked() {
+                        self.camera.orthographic = !self.camera.orthographic;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .checkbox(&mut self.protein_view.show_sequence_bar, "蛋白序列与配体栏")
+                        .changed()
+                    {
+                        ui.close_menu();
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.protein_view.show_noncovalent_lines,
+                            "显示氢键与金属配位线",
+                        )
+                        .changed()
+                    {
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("渲染器与图片导出...").clicked() {
                         self.show_render_export = true;
                         ui.close_menu();
@@ -635,6 +663,19 @@ impl OrcaViewApp {
                 ui.separator();
                 if ui.selectable_label(self.show_qmmm_panel, "QM/MM").clicked() {
                     self.show_qmmm_panel = !self.show_qmmm_panel;
+                }
+                if ui
+                    .selectable_label(self.protein_view.show_sequence_bar, "序列/配体")
+                    .clicked()
+                {
+                    self.protein_view.show_sequence_bar = !self.protein_view.show_sequence_bar;
+                }
+                if ui
+                    .selectable_label(self.camera.orthographic, "正交")
+                    .on_hover_text("切换正交/透视投影")
+                    .clicked()
+                {
+                    self.camera.orthographic = !self.camera.orthographic;
                 }
                 if ui.selectable_label(self.show_job_setup, "Job Setup").clicked() {
                     self.show_job_setup = !self.show_job_setup;
@@ -1673,6 +1714,9 @@ impl OrcaViewApp {
 
                 // Draw live pinned 3D measurement overlays (distances, angles, dihedrals).
                 self.draw_pinned_measurement_overlays(ui, rect);
+                // Draw non-covalent H-bond / metal coordination lines and partial charge labels.
+                self.draw_noncovalent_overlays(ui, rect);
+                self.draw_charge_overlays(ui, rect);
 
                 // Draw ordered selection badges (1..N) over selected atoms.
                 for (idx, &atom_id) in self.selection.ordered().iter().enumerate() {
@@ -1728,6 +1772,7 @@ impl eframe::App for OrcaViewApp {
         self.draw_menu_bar(ctx);
         self.draw_toolbar(ctx);
         self.draw_status_bar(ctx);
+        self.draw_sequence_bar(ctx);
         self.draw_viewport(ctx);
         self.draw_qmmm_panel(ctx);
         self.draw_builder_panel(ctx);

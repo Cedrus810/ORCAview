@@ -23,7 +23,7 @@ pub use geometry_report::{
 };
 pub use io::cube::CubeData;
 pub use io::orca_inp::ParsedOrcaInput;
-pub use io::orca_out::{OrcaFrame, OrcaResult, VibrationalMode};
+pub use io::orca_out::{OrcaFrame, OrcaResult, ThermochemistrySummary, VibrationalMode};
 pub use isosurface::{extract_isosurface, IsosurfaceMesh};
 pub use model::{
     Atom, AtomId, Bond, BondOrder, BondSource, ResidueKey, SecondaryStructure, Structure,
