@@ -1,0 +1,537 @@
+use eframe::egui;
+use glam::Vec3;
+use orcaview_core::OrcaResult;
+
+use crate::app::OrcaViewApp;
+
+const HARTREE_TO_KCAL: f64 = 627.5094740631;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultsTab {
+    Trajectory,
+    Frequencies,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultsViewState {
+    pub result: OrcaResult,
+    pub tab: ResultsTab,
+    pub current_frame: usize,
+    pub selected_mode: Option<usize>,
+    pub playing_vibration: bool,
+    pub vib_phase: f32,
+    pub vib_amplitude: f32,
+    pub vib_speed: f32,
+    /// Cached equilibrium coordinates of the active frame before applying vibrational displacement.
+    pub equilibrium_positions: Vec<Vec3>,
+}
+
+impl ResultsViewState {
+    pub fn from_result(result: OrcaResult) -> Self {
+        let last = result.frames.len().saturating_sub(1);
+        let equilibrium_positions = result
+            .frames
+            .get(last)
+            .map(|f| f.structure.atoms().iter().map(|a| a.position).collect())
+            .unwrap_or_default();
+        let tab = if result.frames.len() <= 1 && !result.vibrations.is_empty() {
+            ResultsTab::Frequencies
+        } else {
+            ResultsTab::Trajectory
+        };
+        Self {
+            result,
+            tab,
+            current_frame: last,
+            selected_mode: None,
+            playing_vibration: false,
+            vib_phase: 0.0,
+            vib_amplitude: 0.45,
+            vib_speed: 4.5,
+            equilibrium_positions,
+        }
+    }
+}
+
+impl OrcaViewApp {
+    /// Load an ORCA `.out` or `_trj.xyz` result into the viewer without resetting the camera
+    /// unless `reframe_camera` is true.
+    pub fn load_orca_result(&mut self, result: OrcaResult, reframe_camera: bool) {
+        let state = ResultsViewState::from_result(result);
+        if let Some(frame) = state.result.frames.get(state.current_frame) {
+            self.structure = frame.structure.clone();
+            self.selection.clear();
+            self.geom_edit = None;
+            if reframe_camera {
+                self.camera.frame_structure(&self.structure);
+            }
+            self.instances_dirty = true;
+        }
+        let n_frames = state.result.frames.len();
+        let n_modes = state.result.vibrations.len();
+        self.status_hint = format!(
+            "已载入 ORCA 结果: {} ({} 帧, {} 个振动模式)",
+            state.result.title, n_frames, n_modes
+        );
+        self.orca_results = Some(state);
+        self.show_results_panel = true;
+    }
+
+    pub fn select_result_frame(&mut self, frame_idx: usize) {
+        let Some(res_state) = self.orca_results.as_mut() else {
+            return;
+        };
+        if frame_idx >= res_state.result.frames.len() {
+            return;
+        }
+        res_state.playing_vibration = false;
+        res_state.current_frame = frame_idx;
+        let frame = &res_state.result.frames[frame_idx];
+        self.structure = frame.structure.clone();
+        res_state.equilibrium_positions = self
+            .structure
+            .atoms()
+            .iter()
+            .map(|a| a.position)
+            .collect();
+        self.instances_dirty = true;
+    }
+
+    pub fn stop_vibration_animation(&mut self) {
+        let Some(res_state) = self.orca_results.as_mut() else {
+            return;
+        };
+        if res_state.playing_vibration || res_state.vib_phase != 0.0 {
+            res_state.playing_vibration = false;
+            res_state.vib_phase = 0.0;
+            // Restore exact equilibrium geometry
+            let ids: Vec<_> = self.structure.atoms().iter().map(|a| a.id).collect();
+            for (id, &eq_pos) in ids.into_iter().zip(res_state.equilibrium_positions.iter()) {
+                if let Some(a) = self.structure.atom_mut(id) {
+                    a.position = eq_pos;
+                }
+            }
+            self.instances_dirty = true;
+        }
+    }
+
+    /// Advance vibrational animation each frame when playing.
+    pub fn tick_vibration_animation(&mut self, ctx: &egui::Context) {
+        let Some(res_state) = self.orca_results.as_mut() else {
+            return;
+        };
+        if !res_state.playing_vibration {
+            return;
+        }
+        let Some(mode_idx) = res_state.selected_mode else {
+            res_state.playing_vibration = false;
+            return;
+        };
+        let Some(mode) = res_state.result.vibrations.get(mode_idx) else {
+            res_state.playing_vibration = false;
+            return;
+        };
+        if mode.displacements.len() != res_state.equilibrium_positions.len() {
+            res_state.playing_vibration = false;
+            return;
+        }
+
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        res_state.vib_phase = (res_state.vib_phase + dt * res_state.vib_speed) % std::f32::consts::TAU;
+        let scale = res_state.vib_phase.sin() * res_state.vib_amplitude;
+
+        let ids: Vec<_> = self.structure.atoms().iter().map(|a| a.id).collect();
+        for ((id, &eq_pos), &disp) in ids
+            .into_iter()
+            .zip(res_state.equilibrium_positions.iter())
+            .zip(mode.displacements.iter())
+        {
+            if let Some(a) = self.structure.atom_mut(id) {
+                a.position = eq_pos + disp * scale;
+            }
+        }
+        self.instances_dirty = true;
+        ctx.request_repaint();
+    }
+
+    pub fn draw_results_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_results_panel {
+            return;
+        }
+
+        let mut open = self.show_results_panel;
+        let mut frame_to_select: Option<usize> = None;
+        let mut stop_vib_requested = false;
+        let mut start_vib_mode: Option<usize> = None;
+        let mut detach_editable = false;
+
+        egui::Window::new("ORCA Results")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(480.0)
+            .default_height(420.0)
+            .show(ctx, |ui| {
+                let Some(res_state) = self.orca_results.as_mut() else {
+                    ui.label("尚未载入 ORCA 结果文件。");
+                    ui.small("可拖入 .out 或 _trj.xyz 文件，或从 File 菜单打开内置样例 butane_opt_freq.out。");
+                    return;
+                };
+
+                // Status header
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&res_state.result.title).strong());
+                    if res_state.result.terminated_normally {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(100, 220, 130),
+                            "● 正常结束",
+                        );
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(245, 195, 65),
+                            "● 未完成 / 中断",
+                        );
+                    }
+                    if res_state.result.optimization_converged {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(110, 200, 255),
+                            "✓ 优化收敛",
+                        );
+                    }
+                });
+
+                for miss in &res_state.result.missing_items {
+                    ui.colored_label(egui::Color32::from_rgb(245, 200, 70), format!("⚠ {miss}"));
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut res_state.tab,
+                        ResultsTab::Trajectory,
+                        format!("优化 / 扫描轨迹 ({})", res_state.result.frames.len()),
+                    );
+                    ui.selectable_value(
+                        &mut res_state.tab,
+                        ResultsTab::Frequencies,
+                        format!("振动频率 ({})", res_state.result.vibrations.len()),
+                    );
+                });
+                ui.separator();
+
+                match res_state.tab {
+                    ResultsTab::Trajectory => {
+                        let n_frames = res_state.result.frames.len();
+                        let min_e = res_state.result.min_energy_hartree();
+
+                        // Interactive vector energy plot (zero extra crate dependency)
+                        let energies: Vec<Option<f64>> = res_state
+                            .result
+                            .frames
+                            .iter()
+                            .map(|f| f.energy_hartree)
+                            .collect();
+                        if let Some(clicked_idx) = draw_energy_curve(
+                            ui,
+                            &energies,
+                            res_state.current_frame,
+                            min_e,
+                        ) {
+                            frame_to_select = Some(clicked_idx);
+                        }
+
+                        ui.add_space(6.0);
+                        let cur = res_state.current_frame;
+                        if let Some(f) = res_state.result.frames.get(cur) {
+                            let e_str = match (f.energy_hartree, min_e) {
+                                (Some(e), Some(m)) => format!(
+                                    "E = {:.6} Eh   (ΔE = {:+.2} kcal/mol)",
+                                    e,
+                                    (e - m) * HARTREE_TO_KCAL
+                                ),
+                                (Some(e), None) => format!("E = {:.6} Eh", e),
+                                (None, _) => "无能量记录".into(),
+                            };
+                            ui.monospace(format!("帧 {}/{}   {e_str}", cur + 1, n_frames));
+                        }
+
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(cur > 0, egui::Button::new("◀ 上一帧")).clicked()
+                            {
+                                frame_to_select = Some(cur - 1);
+                            }
+                            let mut slider_idx = cur;
+                            if n_frames > 1
+                                && ui
+                                    .add(
+                                        egui::Slider::new(&mut slider_idx, 0..=(n_frames - 1))
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                            {
+                                frame_to_select = Some(slider_idx);
+                            }
+                            if ui
+                                .add_enabled(cur + 1 < n_frames, egui::Button::new("下一帧 ▶"))
+                                .clicked()
+                            {
+                                frame_to_select = Some(cur + 1);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.button("从当前帧创建可编辑结构").clicked() {
+                                detach_editable = true;
+                            }
+                        });
+                    }
+                    ResultsTab::Frequencies => {
+                        if res_state.result.vibrations.is_empty() {
+                            ui.label("该输出文件不包含振动频率数据。");
+                        } else {
+                            let n_imag = res_state
+                                .result
+                                .vibrations
+                                .iter()
+                                .filter(|m| m.is_imaginary())
+                                .count();
+                            if n_imag > 0 {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 110, 110),
+                                    format!("检测到 {n_imag} 个虚频（过渡态/鞍点特征）"),
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(100, 220, 130),
+                                    "无虚频（局部极小点）",
+                                );
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label("振幅");
+                                ui.add(
+                                    egui::Slider::new(&mut res_state.vib_amplitude, 0.1..=1.5)
+                                        .step_by(0.05),
+                                );
+                                ui.label("速度");
+                                ui.add(
+                                    egui::Slider::new(&mut res_state.vib_speed, 1.0..=12.0)
+                                        .step_by(0.5),
+                                );
+                            });
+
+                            ui.horizontal(|ui| {
+                                if res_state.playing_vibration {
+                                    if ui.button("⏹ 停止并恢复平衡构型").clicked() {
+                                        stop_vib_requested = true;
+                                    }
+                                } else if let Some(sel) = res_state.selected_mode {
+                                    let has_disp = res_state
+                                        .result
+                                        .vibrations
+                                        .get(sel)
+                                        .is_some_and(|m| !m.displacements.is_empty());
+                                    if ui
+                                        .add_enabled(has_disp, egui::Button::new("▶ 播放选中振动"))
+                                        .clicked()
+                                    {
+                                        start_vib_mode = Some(sel);
+                                    }
+                                }
+                            });
+
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt("orca_freq_table_scroll")
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    for (i, mode) in res_state.result.vibrations.iter().enumerate()
+                                    {
+                                        let selected = res_state.selected_mode == Some(i);
+                                        let ir_str = mode
+                                            .ir_intensity
+                                            .map(|v| format!("IR {v:>6.2}"))
+                                            .unwrap_or_else(|| "IR    --".into());
+                                        let tag = if mode.is_imaginary() {
+                                            " [虚频]"
+                                        } else {
+                                            ""
+                                        };
+                                        let label = format!(
+                                            "Mode {:>3}   {:>9.2} cm⁻¹   {ir_str}{tag}",
+                                            mode.index, mode.frequency_cm1
+                                        );
+                                        let rich = if mode.is_imaginary() {
+                                            egui::RichText::new(label)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(255, 110, 110))
+                                        } else {
+                                            egui::RichText::new(label).monospace()
+                                        };
+                                        if ui.selectable_label(selected, rich).clicked() {
+                                            res_state.selected_mode = Some(i);
+                                            if !mode.displacements.is_empty() {
+                                                start_vib_mode = Some(i);
+                                            } else {
+                                                stop_vib_requested = true;
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
+            });
+
+        if !open {
+            stop_vib_requested = true;
+        }
+        self.show_results_panel = open;
+
+        if stop_vib_requested {
+            self.stop_vibration_animation();
+        }
+        if let Some(idx) = frame_to_select {
+            self.select_result_frame(idx);
+        }
+        if let Some(mode_idx) = start_vib_mode {
+            if let Some(res_state) = self.orca_results.as_mut() {
+                res_state.selected_mode = Some(mode_idx);
+                res_state.playing_vibration = true;
+            }
+        }
+        if detach_editable {
+            self.stop_vibration_animation();
+            self.orca_results = None;
+            self.show_results_panel = false;
+            self.status_hint = "已从结果帧分离为独立可编辑结构".into();
+        }
+    }
+}
+
+/// Interactive vector energy plot rendered directly with `egui::Painter`.
+/// Returns `Some(frame_idx)` if the user clicks or drags on the plot.
+fn draw_energy_curve(
+    ui: &mut egui::Ui,
+    energies: &[Option<f64>],
+    current_frame: usize,
+    min_energy: Option<f64>,
+) -> Option<usize> {
+    let desired = egui::vec2(ui.available_width().max(260.0), 165.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(24, 28, 34));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+    );
+
+    let pad_l = 48.0;
+    let pad_r = 14.0;
+    let pad_t = 14.0;
+    let pad_b = 22.0;
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + pad_l, rect.top() + pad_t),
+        egui::pos2(rect.right() - pad_r, rect.bottom() - pad_b),
+    );
+
+    let valid: Vec<(usize, f64)> = energies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.map(|v| (i, v)))
+        .collect();
+
+    if valid.is_empty() {
+        painter.text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            "无能量数据可绘制",
+            egui::FontId::proportional(12.0),
+            egui::Color32::GRAY,
+        );
+        return None;
+    }
+
+    let base_e = min_energy.unwrap_or(valid[0].1);
+    let rel_kcal: Vec<(usize, f64)> = valid
+        .iter()
+        .map(|&(i, e)| (i, (e - base_e) * HARTREE_TO_KCAL))
+        .collect();
+    let y_max = rel_kcal
+        .iter()
+        .map(|&(_, y)| y)
+        .fold(0.0_f64, f64::max)
+        .max(0.5);
+
+    // Horizontal grid lines
+    for step in 0..=3 {
+        let frac = step as f32 / 3.0;
+        let y = plot.bottom() - frac * plot.height();
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 60)),
+        );
+        let val = y_max * frac as f64;
+        painter.text(
+            egui::pos2(plot.left() - 5.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{val:.1}"),
+            egui::FontId::monospace(10.0),
+            egui::Color32::from_rgb(160, 170, 185),
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 8.0),
+        egui::Align2::LEFT_TOP,
+        "ΔE (kcal/mol)",
+        egui::FontId::proportional(10.0),
+        egui::Color32::from_rgb(160, 170, 185),
+    );
+
+    let n = energies.len().max(1);
+    let to_screen = |idx: usize, y_val: f64| -> egui::Pos2 {
+        let x_frac = if n <= 1 {
+            0.5
+        } else {
+            idx as f32 / (n - 1) as f32
+        };
+        let y_frac = (y_val / y_max).clamp(0.0, 1.0) as f32;
+        egui::pos2(
+            plot.left() + x_frac * plot.width(),
+            plot.bottom() - y_frac * plot.height(),
+        )
+    };
+
+    let pts: Vec<egui::Pos2> = rel_kcal.iter().map(|&(i, y)| to_screen(i, y)).collect();
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::line(
+            pts.clone(),
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(80, 185, 255)),
+        ));
+    }
+
+    for (&(idx, _), &pt) in rel_kcal.iter().zip(pts.iter()) {
+        let is_cur = idx == current_frame;
+        painter.circle_filled(
+            pt,
+            if is_cur { 5.5 } else { 3.5 },
+            if is_cur {
+                egui::Color32::from_rgb(255, 205, 50)
+            } else {
+                egui::Color32::from_rgb(110, 205, 255)
+            },
+        );
+    }
+
+    // Click or drag to scrub frame index
+    if (resp.clicked() || resp.dragged()) && n > 1 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            let chosen = (frac * (n - 1) as f32).round() as usize;
+            return Some(chosen.min(n - 1));
+        }
+    }
+
+    None
+}

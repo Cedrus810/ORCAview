@@ -1,0 +1,1307 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+use eframe::egui_wgpu;
+use glam::{Vec2, Vec3};
+use orcaview_core::{
+    camera::pick_atom, io, parse_selection_query, AtomId, EditDelta, Element, GeomEditKind,
+    GeomEditSession, Measurement, OrcaJobSpec, QmmmPartition, Selection, SelectionQuery, Structure,
+    TrackballCamera, UndoStack,
+};
+use orcaview_render::{
+    build_cartoon_mesh, build_styled_scene, default_display_for, AtomInstance, BondInstance,
+    CameraUniform, DisplaySettings, QmmmViewScope, RenderPreset, RibbonVertex, SceneGpuResources,
+};
+
+use crate::input::{GestureAction, PointerGesture, ViewportButton};
+use crate::job_setup::JobSetupTab;
+use crate::render_export::{PendingPngExport, RenderExportSettings};
+use crate::results::{ResultsTab, ResultsViewState};
+
+struct ViewportRenderCallback {
+    width: u32,
+    height: u32,
+    camera: CameraUniform,
+    clear_color: [f64; 4],
+    atoms: Option<Vec<AtomInstance>>,
+    bonds: Option<Vec<BondInstance>>,
+    ribbon: Option<(Vec<RibbonVertex>, Vec<u32>)>,
+    pending_export: Option<PendingPngExport>,
+}
+
+impl egui_wgpu::CallbackTrait for ViewportRenderCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(gpu) = callback_resources.get_mut::<SceneGpuResources>() {
+            let ribbon_ref = self
+                .ribbon
+                .as_ref()
+                .map(|(v, i)| (v.as_slice(), i.as_slice()));
+            gpu.prepare_and_render(
+                device,
+                queue,
+                egui_encoder,
+                self.width,
+                self.height,
+                &self.camera,
+                self.clear_color,
+                self.atoms.as_deref(),
+                self.bonds.as_deref(),
+                ribbon_ref,
+            );
+            if let Some(exp) = &self.pending_export {
+                let res = gpu
+                    .render_offscreen_png(
+                        device,
+                        queue,
+                        exp.width,
+                        exp.height,
+                        &exp.camera,
+                        exp.clear_color,
+                        &exp.output_path,
+                    )
+                    .map(|()| {
+                        format!(
+                            "已导出 {}×{} PNG: {}",
+                            exp.width,
+                            exp.height,
+                            exp.output_path.display()
+                        )
+                    });
+                if let Ok(mut slot) = exp.result_slot.lock() {
+                    *slot = Some(res);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(gpu) = callback_resources.get::<SceneGpuResources>() {
+            gpu.blit(render_pass);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    screen_pos: egui::Pos2,
+    /// Temporary target if user right-clicked an unselected atom (never modifies `selection`).
+    temp_atom: Option<AtomId>,
+}
+
+pub struct OrcaViewApp {
+    pub structure: Structure,
+    pub selection: Selection,
+    pub qmmm: QmmmPartition,
+    pub orca_job: OrcaJobSpec,
+    pub undo: UndoStack,
+    pub camera: TrackballCamera,
+    pub display: DisplaySettings,
+
+    pub instances_dirty: bool,
+
+    // UI transient state (never mutates calculation sets).
+    pub gesture: PointerGesture,
+    pub hovered_atom: Option<AtomId>,
+    context_menu: Option<ContextMenuState>,
+    pub geom_edit: Option<GeomEditSession>,
+    pub show_qmmm_panel: bool,
+    pub show_job_setup: bool,
+    pub job_setup_tab: JobSetupTab,
+    pub job_export_dir: String,
+    pub orca_results: Option<ResultsViewState>,
+    pub show_results_panel: bool,
+    pub render_export: RenderExportSettings,
+    pub show_render_export: bool,
+    pub pending_png_export: Option<PendingPngExport>,
+    pub export_result_slot: Arc<Mutex<Option<Result<String, String>>>>,
+    pub pocket_radius_angstrom: f32,
+    pub pocket_by_residue: bool,
+    pub pocket_exclude_solvent: bool,
+    pub pocket_preview_active: bool,
+    pub pocket_preview_atoms: HashSet<AtomId>,
+    pub query_input: String,
+    pub show_qmmm_input_preview: bool,
+    pub status_hint: String,
+}
+
+impl OrcaViewApp {
+    pub fn new(initial_path: Option<String>) -> Self {
+        let mut structure = Structure::new("Untitled");
+        let mut status_hint =
+            "拖入 XYZ / MOL2 / PDB / ORCA .out 文件开始，或从 File 菜单打开样例".to_string();
+        let mut orca_job = OrcaJobSpec::default();
+        let mut orca_results: Option<ResultsViewState> = None;
+        let mut show_results_panel = false;
+        let mut render_export = RenderExportSettings::default();
+
+        if let Some(path) = initial_path {
+            if let Some(stem) = std::path::Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+            {
+                if !stem.is_empty() {
+                    orca_job.job_name = stem.to_string();
+                    render_export.output_path = format!("./exports/{stem}.png");
+                }
+            }
+            if let Some(fname) = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+            {
+                if fname.to_ascii_lowercase().ends_with(".pdb") {
+                    orca_job.external_pdb_name = fname.to_string();
+                }
+            }
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let lower = path.to_ascii_lowercase();
+                if lower.ends_with(".out") {
+                    match io::orca_out::parse_orca_out(&content, &path) {
+                        Ok(res) => {
+                            let state = ResultsViewState::from_result(res);
+                            if let Some(frame) = state.result.frames.get(state.current_frame) {
+                                structure = frame.structure.clone();
+                            }
+                            status_hint = format!(
+                                "已载入 ORCA 结果 {path} ({} 帧, {} 振动模式)",
+                                state.result.frames.len(),
+                                state.result.vibrations.len()
+                            );
+                            orca_results = Some(state);
+                            show_results_panel = true;
+                        }
+                        Err(err) => {
+                            status_hint = format!("ORCA .out 解析失败: {err}");
+                        }
+                    }
+                } else if lower.ends_with("_trj.xyz") {
+                    match io::orca_out::parse_orca_trj_xyz(&content, &path) {
+                        Ok(res) => {
+                            let state = ResultsViewState::from_result(res);
+                            if let Some(frame) = state.result.frames.get(state.current_frame) {
+                                structure = frame.structure.clone();
+                            }
+                            status_hint = format!(
+                                "已载入 ORCA 轨迹 {path} ({} 帧)",
+                                state.result.frames.len()
+                            );
+                            orca_results = Some(state);
+                            show_results_panel = true;
+                        }
+                        Err(err) => {
+                            status_hint = format!("ORCA 轨迹解析失败: {err}");
+                        }
+                    }
+                } else {
+                    let parsed = if lower.ends_with(".cif") || lower.ends_with(".mmcif") {
+                        io::mmcif::parse_mmcif(&content, &path)
+                    } else if lower.ends_with(".pdb") {
+                        io::pdb::parse_pdb(&content, &path)
+                    } else if lower.ends_with(".mol2") {
+                        io::mol2::parse_mol2(&content)
+                    } else {
+                        io::xyz::parse_xyz(&content)
+                    };
+                    match parsed {
+                        Ok(s) => {
+                            status_hint = format!("已载入 {path} ({} atoms)", s.atom_count());
+                            structure = s;
+                        }
+                        Err(err) => {
+                            status_hint = format!("打开失败: {err}");
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut camera = TrackballCamera::default();
+        camera.frame_structure(&structure);
+        let display = default_display_for(&structure);
+
+        Self {
+            structure,
+            selection: Selection::default(),
+            qmmm: QmmmPartition::new(),
+            orca_job,
+            undo: UndoStack::default(),
+            camera,
+            display,
+            instances_dirty: true,
+            gesture: PointerGesture::Idle,
+            hovered_atom: None,
+            context_menu: None,
+            geom_edit: None,
+            show_qmmm_panel: false,
+            show_job_setup: false,
+            job_setup_tab: JobSetupTab::Method,
+            job_export_dir: "./orca_jobs".into(),
+            orca_results,
+            show_results_panel,
+            render_export,
+            show_render_export: false,
+            pending_png_export: None,
+            export_result_slot: Arc::new(Mutex::new(None)),
+            pocket_radius_angstrom: 5.0,
+            pocket_by_residue: true,
+            pocket_exclude_solvent: true,
+            pocket_preview_active: false,
+            pocket_preview_atoms: HashSet::new(),
+            query_input: "byres around 4.5 ligand and not solvent".into(),
+            show_qmmm_input_preview: false,
+            status_hint,
+        }
+    }
+
+    fn cancel_geom_edit(&mut self) {
+        if let Some(session) = self.geom_edit.take() {
+            session.restore(&mut self.structure);
+            self.instances_dirty = true;
+            self.status_hint = "已取消几何预览".into();
+        }
+    }
+
+    fn commit_geom_edit(&mut self) {
+        if let Some(session) = self.geom_edit.take() {
+            let label = session.label();
+            let delta = session.into_undo_delta(&self.structure);
+            self.undo.push(delta);
+            self.instances_dirty = true;
+            self.status_hint = format!("已提交: {label}");
+        }
+    }
+
+    fn start_geom_edit(&mut self, kind: GeomEditKind) {
+        self.cancel_geom_edit();
+        match GeomEditSession::start(&self.structure, kind, true) {
+            Ok(session) => {
+                self.status_hint = format!("正在{}（Esc 取消，Enter 确认）", session.label());
+                self.geom_edit = Some(session);
+                self.instances_dirty = true;
+            }
+            Err(err) => {
+                self.status_hint = format!("{err}");
+            }
+        }
+    }
+
+    fn handle_esc(&mut self) {
+        // Layered dismissal: context menu -> active geometry preview -> floating panels -> selection.
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+        } else if self.geom_edit.is_some() {
+            self.cancel_geom_edit();
+        } else if self.show_render_export {
+            self.show_render_export = false;
+        } else if self.show_results_panel {
+            self.stop_vibration_animation();
+            self.show_results_panel = false;
+        } else if self.show_qmmm_panel {
+            self.show_qmmm_panel = false;
+        } else if self.show_job_setup {
+            self.show_job_setup = false;
+        } else if !self.selection.is_empty() {
+            self.selection.clear();
+            self.instances_dirty = true;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.handle_esc();
+        }
+        if self.geom_edit.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.commit_geom_edit();
+        }
+        let cmd_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if cmd_z {
+            self.cancel_geom_edit();
+            if shift {
+                if self.undo.redo(&mut self.structure, &mut self.qmmm) {
+                    self.instances_dirty = true;
+                }
+            } else if self.undo.undo(&mut self.structure, &mut self.qmmm) {
+                self.instances_dirty = true;
+            }
+        }
+    }
+
+    fn draw_menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Load Sample: Butane (.xyz)").clicked() {
+                        *self = Self::new(Some("samples/butane.xyz".into()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Load Sample: Helix Pocket (.pdb)").clicked() {
+                        *self = Self::new(Some("samples/helix_pocket.pdb".into()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Load Sample: Mini Pocket (.pdb)").clicked() {
+                        *self = Self::new(Some("samples/mini_pocket.pdb".into()));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Load Sample: Butane Opt+Freq (.out)").clicked() {
+                        *self = Self::new(Some("samples/butane_opt_freq.out".into()));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("导出高分辨率 PNG...").clicked() {
+                        self.show_render_export = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    if ui
+                        .add_enabled(self.undo.can_undo(), egui::Button::new("Undo (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        self.cancel_geom_edit();
+                        self.undo.undo(&mut self.structure, &mut self.qmmm);
+                        self.instances_dirty = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.undo.can_redo(),
+                            egui::Button::new("Redo (Ctrl+Shift+Z)"),
+                        )
+                        .clicked()
+                    {
+                        self.cancel_geom_edit();
+                        self.undo.redo(&mut self.structure, &mut self.qmmm);
+                        self.instances_dirty = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    if ui.button("Center & Fit").clicked() {
+                        self.camera.frame_structure(&self.structure);
+                        ui.close_menu();
+                    }
+                    if ui.button("渲染器与图片导出...").clicked() {
+                        self.show_render_export = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Calculate", |ui| {
+                    if ui.button("Job Setup...").clicked() {
+                        self.show_job_setup = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("QM/MM...").clicked() {
+                        self.show_qmmm_panel = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Results", |ui| {
+                    if ui.button("Optimization / Scan...").clicked() {
+                        self.show_results_panel = true;
+                        if let Some(r) = self.orca_results.as_mut() {
+                            r.tab = ResultsTab::Trajectory;
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Frequencies / Vibration...").clicked() {
+                        self.show_results_panel = true;
+                        if let Some(r) = self.orca_results.as_mut() {
+                            r.tab = ResultsTab::Frequencies;
+                        }
+                        ui.close_menu();
+                    }
+                    let _ = ui.button("Orbitals (M5)");
+                });
+                ui.menu_button("Tools", |ui| {
+                    let _ = ui.button("Clean Geometry");
+                });
+                ui.menu_button("Help", |ui| {
+                    let _ = ui.button("Diagnostics");
+                });
+            });
+        });
+    }
+
+    fn draw_toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("居中").clicked() {
+                    self.camera.frame_structure(&self.structure);
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(self.undo.can_undo(), egui::Button::new("撤销"))
+                    .clicked()
+                {
+                    self.cancel_geom_edit();
+                    self.undo.undo(&mut self.structure, &mut self.qmmm);
+                    self.instances_dirty = true;
+                }
+                if ui
+                    .add_enabled(self.undo.can_redo(), egui::Button::new("重做"))
+                    .clicked()
+                {
+                    self.cancel_geom_edit();
+                    self.undo.redo(&mut self.structure, &mut self.qmmm);
+                    self.instances_dirty = true;
+                }
+                ui.separator();
+                if ui.selectable_label(self.show_qmmm_panel, "QM/MM").clicked() {
+                    self.show_qmmm_panel = !self.show_qmmm_panel;
+                }
+                if ui.selectable_label(self.show_job_setup, "Job Setup").clicked() {
+                    self.show_job_setup = !self.show_job_setup;
+                }
+                if ui.selectable_label(self.show_results_panel, "结果").clicked() {
+                    self.show_results_panel = !self.show_results_panel;
+                    if !self.show_results_panel {
+                        self.stop_vibration_animation();
+                    }
+                }
+                if ui.selectable_label(self.show_render_export, "渲染/导出PNG").clicked() {
+                    self.show_render_export = !self.show_render_export;
+                }
+                ui.separator();
+                for (preset, label) in [
+                    (RenderPreset::BallAndStick, "球棍"),
+                    (RenderPreset::Sticks, "棒状"),
+                    (RenderPreset::ThinSticks, "细棍"),
+                    (RenderPreset::QmmmLayered, "QM/MM分层"),
+                ] {
+                    if ui
+                        .selectable_label(self.display.preset == preset, label)
+                        .clicked()
+                    {
+                        self.display.preset = preset;
+                        self.instances_dirty = true;
+                    }
+                }
+                ui.separator();
+                if ui
+                    .toggle_value(&mut self.display.show_solvent, "显示水")
+                    .changed()
+                {
+                    self.instances_dirty = true;
+                }
+                if self.display.preset == RenderPreset::QmmmLayered {
+                    for (scope, label) in [
+                        (QmmmViewScope::AllEnvironment, "全部"),
+                        (QmmmViewScope::QmAndPocket, "口袋"),
+                        (QmmmViewScope::QmOnly, "仅QM"),
+                    ] {
+                        if ui
+                            .selectable_label(self.display.scope == scope, label)
+                            .clicked()
+                        {
+                            self.display.scope = scope;
+                            self.instances_dirty = true;
+                        }
+                    }
+                }
+                match self.selection.ordered() {
+                    &[a, b] => {
+                        ui.separator();
+                        if ui.button("调整距离...").clicked() {
+                            self.start_geom_edit(GeomEditKind::Distance { a, b });
+                        }
+                    }
+                    &[a, b, c] => {
+                        ui.separator();
+                        if ui.button("调整键角...").clicked() {
+                            self.start_geom_edit(GeomEditKind::Angle { a, b, c });
+                        }
+                    }
+                    &[a, b, c, d] => {
+                        ui.separator();
+                        if ui.button("调整二面角...").clicked() {
+                            self.start_geom_edit(GeomEditKind::Dihedral { a, b, c, d });
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        });
+    }
+
+    fn draw_status_bar(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{}   {} atoms   Charge {}   Mult {}",
+                    self.structure.title,
+                    self.structure.atom_count(),
+                    self.structure.charge,
+                    self.structure.multiplicity
+                ));
+                ui.separator();
+                if !self.qmmm.qm_atoms.is_empty() {
+                    ui.label(format!(
+                        "QM {}  活动 {}  跨区键 {}",
+                        self.qmmm.qm_atoms.len(),
+                        self.qmmm.active_atoms.len(),
+                        self.qmmm.boundary_bonds(&self.structure).len()
+                    ));
+                    ui.separator();
+                }
+                if let Some(meas) = self.selection.measure(&self.structure) {
+                    let text = match meas {
+                        Measurement::DistanceAngstrom(d) => format!("距离: {d:.3} Å"),
+                        Measurement::AngleDegrees(a) => format!("键角: {a:.2}°"),
+                        Measurement::DihedralDegrees(Some(d)) => format!("二面角: {d:+.2}°"),
+                        Measurement::DihedralDegrees(None) => "二面角: 共线未定义".into(),
+                    };
+                    ui.label(text);
+                } else if !self.selection.is_empty() {
+                    ui.label(format!("已选 {} 个原子", self.selection.len()));
+                } else if let Some(hid) = self.hovered_atom {
+                    if let Some(atom) = self.structure.atom(hid) {
+                        if let Some(res) = &atom.residue {
+                            ui.label(format!(
+                                "{} / {} {} / {}",
+                                res.chain_id, res.res_name, res.res_seq, atom.name
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "{} #{}",
+                                atom.element.symbol(),
+                                self.structure.orca_index(hid).unwrap_or(0)
+                            ));
+                        }
+                    }
+                } else {
+                    ui.label(&self.status_hint);
+                }
+            });
+        });
+    }
+
+    fn draw_geom_edit_panel(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.geom_edit.as_ref().map(|s| s.kind) else {
+            return;
+        };
+        let mut commit = false;
+        let mut cancel = false;
+        let mut toggle_side = false;
+        let mut new_val = self.geom_edit.as_ref().unwrap().current_value;
+        let title = self.geom_edit.as_ref().unwrap().label();
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(280.0)
+            .show(ctx, |ui| {
+                let (range, suffix) = match kind {
+                    GeomEditKind::Distance { .. } => (0.5..=6.0, " Å"),
+                    GeomEditKind::Angle { .. } => (10.0..=179.0, "°"),
+                    GeomEditKind::Dihedral { .. } => (-180.0..=180.0, "°"),
+                };
+                ui.add(egui::Slider::new(&mut new_val, range).suffix(suffix));
+                ui.horizontal(|ui| {
+                    if ui.button("切换移动侧").clicked() {
+                        toggle_side = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("确认 (Enter)").clicked() {
+                            commit = true;
+                        }
+                        if ui.button("取消 (Esc)").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if cancel {
+            self.cancel_geom_edit();
+        } else if commit {
+            self.commit_geom_edit();
+        } else if toggle_side {
+            if let Some(session) = self.geom_edit.as_mut() {
+                if let Err(err) = session.toggle_moving_side(&mut self.structure) {
+                    self.status_hint = format!("{err}");
+                }
+                self.instances_dirty = true;
+            }
+        } else if let Some(session) = self.geom_edit.as_mut() {
+            if (new_val - session.current_value).abs() > 1e-4 {
+                session.apply_preview(&mut self.structure, new_val);
+                self.instances_dirty = true;
+            }
+        }
+    }
+
+    fn draw_context_menu(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.context_menu.clone() else {
+            return;
+        };
+
+        let mut close_menu = false;
+        let area_resp = egui::Area::new(egui::Id::new("viewport_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu.screen_pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(170.0);
+
+                    // Target: temporary right-clicked unselected atom, else current selection.
+                    if let Some(atom_id) = menu.temp_atom {
+                        if let Some((atom_el, atom_pos)) = self
+                            .structure
+                            .atom(atom_id)
+                            .map(|a| (a.element, a.position))
+                        {
+                            let idx = self.structure.orca_index(atom_id).unwrap_or(0);
+                            ui.label(
+                                egui::RichText::new(format!("{} #{idx}", atom_el.symbol()))
+                                    .strong(),
+                            );
+                            ui.separator();
+                            if ui.button("设为旋转中心").clicked() {
+                                self.camera.target = atom_pos;
+                                close_menu = true;
+                            }
+                            ui.menu_button("换元素", |ui| {
+                                for el in [
+                                    Element::H,
+                                    Element::C,
+                                    Element::N,
+                                    Element::O,
+                                    Element::F,
+                                    Element::S,
+                                    Element::P,
+                                    Element::CL,
+                                ] {
+                                    if ui.button(el.symbol()).clicked() {
+                                        if let Some(a) = self.structure.atom_mut(atom_id) {
+                                            a.element = el;
+                                            self.structure.bump_version();
+                                            self.undo.push(EditDelta::ChangeElement {
+                                                id: atom_id,
+                                                before: atom_el,
+                                                after: el,
+                                            });
+                                            self.instances_dirty = true;
+                                        }
+                                        close_menu = true;
+                                    }
+                                }
+                            });
+                            if ui.button("加入 QM 区").clicked() {
+                                self.qmmm.add_qm(atom_id);
+                                self.instances_dirty = true;
+                                close_menu = true;
+                            }
+                            if ui.button("冻结该原子 (ORCA)").clicked() {
+                                self.add_freeze_atom(atom_id);
+                                close_menu = true;
+                            }
+                        }
+                    } else {
+                        match self.selection.ordered() {
+                            [] => {
+                                ui.label(egui::RichText::new("画布").strong());
+                                ui.separator();
+                                if ui.button("居中并适配窗口").clicked() {
+                                    self.camera.frame_structure(&self.structure);
+                                    close_menu = true;
+                                }
+                                if ui.button("打开 QM/MM 面板").clicked() {
+                                    self.show_qmmm_panel = true;
+                                    close_menu = true;
+                                }
+                                if ui.button("打开 ORCA Job Setup").clicked() {
+                                    self.show_job_setup = true;
+                                    close_menu = true;
+                                }
+                            }
+                            &[a] => {
+                                if let Some(atom) = self.structure.atom(a) {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} #{}",
+                                            atom.element.symbol(),
+                                            self.structure.orca_index(a).unwrap_or(0)
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.separator();
+                                    if ui.button("设为旋转中心").clicked() {
+                                        self.camera.target = atom.position;
+                                        close_menu = true;
+                                    }
+                                    if ui.button("加入 QM 区").clicked() {
+                                        self.qmmm.add_qm(a);
+                                        self.instances_dirty = true;
+                                        close_menu = true;
+                                    }
+                                    if ui.button("冻结原子 (ORCA)").clicked() {
+                                        self.add_constraint_from_selection();
+                                        close_menu = true;
+                                    }
+                                }
+                            }
+                            &[a, b] => {
+                                if let Some(Measurement::DistanceAngstrom(d)) =
+                                    self.selection.measure(&self.structure)
+                                {
+                                    ui.label(egui::RichText::new(format!("距离 {d:.3} Å")).strong());
+                                    ui.separator();
+                                }
+                                if ui.button("调整距离...").clicked() {
+                                    self.start_geom_edit(GeomEditKind::Distance { a, b });
+                                    close_menu = true;
+                                }
+                                if ui.button("冻结距离 (ORCA)").clicked() {
+                                    self.add_constraint_from_selection();
+                                    close_menu = true;
+                                }
+                                if ui.button("设为 ORCA 扫描坐标...").clicked() {
+                                    self.add_scan_from_selection();
+                                    close_menu = true;
+                                }
+                            }
+                            &[a, b, c] => {
+                                if let Some(Measurement::AngleDegrees(ang)) =
+                                    self.selection.measure(&self.structure)
+                                {
+                                    ui.label(
+                                        egui::RichText::new(format!("键角 {ang:.2}°")).strong(),
+                                    );
+                                    ui.separator();
+                                }
+                                if ui.button("调整键角...").clicked() {
+                                    self.start_geom_edit(GeomEditKind::Angle { a, b, c });
+                                    close_menu = true;
+                                }
+                                if ui.button("冻结键角 (ORCA)").clicked() {
+                                    self.add_constraint_from_selection();
+                                    close_menu = true;
+                                }
+                                if ui.button("设为 ORCA 扫描坐标...").clicked() {
+                                    self.add_scan_from_selection();
+                                    close_menu = true;
+                                }
+                            }
+                            &[a, b, c, d] => {
+                                if let Some(Measurement::DihedralDegrees(Some(dih))) =
+                                    self.selection.measure(&self.structure)
+                                {
+                                    ui.label(
+                                        egui::RichText::new(format!("二面角 {dih:+.2}°")).strong(),
+                                    );
+                                    ui.separator();
+                                }
+                                if ui.button("调整二面角...").clicked() {
+                                    self.start_geom_edit(GeomEditKind::Dihedral { a, b, c, d });
+                                    close_menu = true;
+                                }
+                                if ui.button("冻结二面角 (ORCA)").clicked() {
+                                    self.add_constraint_from_selection();
+                                    close_menu = true;
+                                }
+                                if ui.button("设为 ORCA 扫描坐标...").clicked() {
+                                    self.add_scan_from_selection();
+                                    close_menu = true;
+                                }
+                            }
+                            many => {
+                                ui.label(
+                                    egui::RichText::new(format!("已选 {} 个原子", many.len()))
+                                        .strong(),
+                                );
+                                ui.separator();
+                                if ui.button("全部加入 QM 区").clicked() {
+                                    for &id in many {
+                                        self.qmmm.add_qm(id);
+                                    }
+                                    self.instances_dirty = true;
+                                    close_menu = true;
+                                }
+                                if ui.button("清空选择").clicked() {
+                                    self.selection.clear();
+                                    self.instances_dirty = true;
+                                    close_menu = true;
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+
+        // Close context menu only when clicking strictly outside the popup rect
+        // (using rect.contains avoids child buttons stealing `area_resp.response.hovered()`).
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_none_or(|p| !area_resp.response.rect.contains(p))
+        });
+        if close_menu || clicked_outside {
+            self.context_menu = None;
+        }
+    }
+
+    fn recompute_pocket_preview(&mut self) {
+        if !self.pocket_preview_active {
+            self.pocket_preview_atoms.clear();
+            return;
+        }
+        let base = if !self.selection.is_empty() {
+            SelectionQuery::WithinAtoms {
+                radius: self.pocket_radius_angstrom,
+                center: self.selection.ordered().to_vec(),
+            }
+        } else {
+            SelectionQuery::Around {
+                radius: self.pocket_radius_angstrom,
+                center: Box::new(SelectionQuery::Ligand),
+            }
+        };
+        let expanded = if self.pocket_by_residue {
+            SelectionQuery::ByResidue(Box::new(base))
+        } else {
+            base
+        };
+        let query = if self.pocket_exclude_solvent {
+            SelectionQuery::And(
+                Box::new(expanded),
+                Box::new(SelectionQuery::Not(Box::new(SelectionQuery::Solvent))),
+            )
+        } else {
+            expanded
+        };
+        self.pocket_preview_atoms = query.evaluate(&self.structure).into_iter().collect();
+        self.instances_dirty = true;
+    }
+
+    fn draw_qmmm_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_qmmm_panel {
+            return;
+        }
+        let mut open = self.show_qmmm_panel;
+        let mut need_recompute_preview = false;
+
+        egui::Window::new("QM/MM")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                // Patinae-style selection query bar
+                ui.label(egui::RichText::new("选区表达式").strong());
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.query_input)
+                            .desired_width(220.0)
+                            .hint_text("e.g. chain A and resi 57"),
+                    );
+                    let run_clicked = ui.button("选中").clicked()
+                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if run_clicked {
+                        match parse_selection_query(&self.query_input) {
+                            Ok(q) => {
+                                let hits = q.evaluate(&self.structure);
+                                self.selection.clear();
+                                for id in &hits {
+                                    self.selection.toggle(*id);
+                                }
+                                self.status_hint = format!("选区匹配 {} 个原子", hits.len());
+                                self.instances_dirty = true;
+                                need_recompute_preview = true;
+                            }
+                            Err(err) => {
+                                self.status_hint = format!("表达式错误: {err}");
+                            }
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.label(egui::RichText::new("邻域预览（以当前选择或配体为中心）").strong());
+                ui.horizontal(|ui| {
+                    ui.label("半径 (Å)");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.pocket_radius_angstrom, 2.0..=12.0)
+                                .step_by(0.1),
+                        )
+                        .changed()
+                    {
+                        self.pocket_preview_active = true;
+                        need_recompute_preview = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut self.pocket_by_residue, "整残基 (byres)").changed() {
+                        need_recompute_preview = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.pocket_exclude_solvent, "排除水")
+                        .changed()
+                    {
+                        need_recompute_preview = true;
+                    }
+                    if ui
+                        .toggle_value(&mut self.pocket_preview_active, "实时高亮")
+                        .changed()
+                    {
+                        need_recompute_preview = true;
+                    }
+                });
+
+                if self.pocket_preview_active {
+                    ui.label(format!(
+                        "预览候选: {} 个原子（确认前不改变分区）",
+                        self.pocket_preview_atoms.len()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("预览 → 加入 QM").clicked() {
+                            let before = self.qmmm.clone();
+                            for &id in &self.pocket_preview_atoms {
+                                self.qmmm.add_qm(id);
+                            }
+                            let after = self.qmmm.clone();
+                            self.undo.push(EditDelta::UpdateQmmm {
+                                label: "邻域加入 QM".into(),
+                                before,
+                                after,
+                            });
+                            self.pocket_preview_active = false;
+                            self.pocket_preview_atoms.clear();
+                            self.instances_dirty = true;
+                        }
+                        if ui.button("预览 → 活动 MM").clicked() {
+                            let before = self.qmmm.clone();
+                            for &id in &self.pocket_preview_atoms {
+                                self.qmmm.set_active(id, true);
+                            }
+                            let after = self.qmmm.clone();
+                            self.undo.push(EditDelta::UpdateQmmm {
+                                label: "邻域设为活动 MM".into(),
+                                before,
+                                after,
+                            });
+                            self.pocket_preview_active = false;
+                            self.pocket_preview_atoms.clear();
+                            self.instances_dirty = true;
+                        }
+                    });
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("已选加入 QM").clicked() {
+                        let before = self.qmmm.clone();
+                        for &id in self.selection.ordered() {
+                            self.qmmm.add_qm(id);
+                        }
+                        let after = self.qmmm.clone();
+                        self.undo.push(EditDelta::UpdateQmmm {
+                            label: "已选加入 QM".into(),
+                            before,
+                            after,
+                        });
+                        self.instances_dirty = true;
+                    }
+                    if ui.button("已选移回 MM").clicked() {
+                        let before = self.qmmm.clone();
+                        for &id in self.selection.ordered() {
+                            self.qmmm.remove_qm(id);
+                        }
+                        let after = self.qmmm.clone();
+                        self.undo.push(EditDelta::UpdateQmmm {
+                            label: "已选移回 MM".into(),
+                            before,
+                            after,
+                        });
+                        self.instances_dirty = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("QM Charge");
+                    ui.add(egui::DragValue::new(&mut self.qmmm.qm_charge).range(-10..=10));
+                    ui.label("Mult");
+                    ui.add(egui::DragValue::new(&mut self.qmmm.qm_multiplicity).range(1..=11));
+                });
+
+                let issues = self.qmmm.validate(&self.structure);
+                ui.label(format!(
+                    "QM: {}  活动: {}  跨区键: {}",
+                    self.qmmm.qm_atoms.len(),
+                    self.qmmm.active_atoms.len(),
+                    self.qmmm.boundary_bonds(&self.structure).len()
+                ));
+                if !issues.is_empty() {
+                    for issue in &issues {
+                        ui.colored_label(egui::Color32::YELLOW, format!("⚠ {issue:?}"));
+                    }
+                }
+
+                ui.toggle_value(&mut self.show_qmmm_input_preview, "检查并预览 %qmmm 输入");
+                if self.show_qmmm_input_preview {
+                    let block = self.qmmm.render_orca_block(&self.structure);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut block.clone())
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+            });
+
+        self.show_qmmm_panel = open;
+        if need_recompute_preview {
+            self.recompute_pocket_preview();
+        }
+    }
+
+    fn project_to_screen(&self, world: Vec3, rect: egui::Rect) -> Option<egui::Pos2> {
+        let aspect = rect.width() / rect.height().max(1.0);
+        let clip = (self.camera.projection_matrix(aspect) * self.camera.view_matrix())
+            .project_point3(world);
+        if clip.z < 0.0 || clip.z > 1.0 {
+            return None;
+        }
+        let sx = rect.left() + (clip.x + 1.0) * 0.5 * rect.width();
+        let sy = rect.top() + (1.0 - clip.y) * 0.5 * rect.height();
+        Some(egui::pos2(sx, sy))
+    }
+
+    fn draw_viewport(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(20, 23, 28)))
+            .show(ctx, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let size = Vec2::new(rect.width(), rect.height());
+
+                let pointer_screen = ui.input(|i| i.pointer.hover_pos());
+                let pointer_pos =
+                    pointer_screen.map(|p| Vec2::new(p.x - rect.left(), p.y - rect.top()));
+
+                if response.hovered() && !self.gesture.is_capturing() && self.context_menu.is_none()
+                {
+                    let new_hover = pointer_pos.and_then(|pos| {
+                        let ray = self.camera.ray_from_screen(pos, size);
+                        pick_atom(&self.structure, ray, 0.65).map(|(id, _)| id)
+                    });
+                    if new_hover != self.hovered_atom {
+                        self.hovered_atom = new_hover;
+                        self.instances_dirty = true;
+                    }
+                }
+
+                // Double-click atom => set rotation center; double-click background => center & fit.
+                if response.double_clicked() {
+                    if let Some(pos) = pointer_pos {
+                        let ray = self.camera.ray_from_screen(pos, size);
+                        if let Some((atom_id, _)) = pick_atom(&self.structure, ray, 0.65) {
+                            if let Some(atom) = self.structure.atom(atom_id) {
+                                self.camera.target = atom.position;
+                            }
+                        } else {
+                            self.camera.frame_structure(&self.structure);
+                        }
+                    }
+                }
+
+                if (response.hovered() || self.gesture.is_capturing()) && self.context_menu.is_none()
+                {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if let Some(pos) = pointer_pos {
+                        if ui.input(|i| i.pointer.primary_pressed()) && response.hovered() {
+                            self.gesture.on_press(ViewportButton::Left, pos);
+                        } else if ui
+                            .input(|i| i.pointer.button_pressed(egui::PointerButton::Middle))
+                            && response.hovered()
+                        {
+                            self.gesture.on_press(ViewportButton::Middle, pos);
+                        } else if ui.input(|i| i.pointer.secondary_pressed()) && response.hovered()
+                        {
+                            self.gesture.on_press(ViewportButton::Right, pos);
+                        }
+
+                        let action = if ui.input(|i| {
+                            i.pointer.primary_released()
+                                || i.pointer.button_released(egui::PointerButton::Middle)
+                                || i.pointer.secondary_released()
+                        }) {
+                            self.gesture.on_release(pos)
+                        } else {
+                            self.gesture.on_move(pos)
+                        };
+
+                        match action {
+                            GestureAction::Rotate(d) => self.camera.rotate_delta(d, size.y),
+                            GestureAction::Pan(d) => self.camera.pan_delta(d, size.y),
+                            GestureAction::ZoomDelta(dy) => {
+                                let factor = (1.0 + dy * 0.005).clamp(0.5, 2.0);
+                                self.camera.zoom_toward(factor, None);
+                            }
+                            GestureAction::LeftClick(click_pos) => {
+                                let ray = self.camera.ray_from_screen(click_pos, size);
+                                if let Some((atom_id, _)) = pick_atom(&self.structure, ray, 0.65) {
+                                    if shift {
+                                        self.selection.toggle(atom_id);
+                                    } else {
+                                        self.selection.select_single(atom_id);
+                                    }
+                                    self.instances_dirty = true;
+                                } else if !shift && !self.selection.is_empty() {
+                                    self.selection.clear();
+                                    self.instances_dirty = true;
+                                }
+                            }
+                            GestureAction::RightClick(click_pos) => {
+                                // Right-click respects existing selection:
+                                // - if clicking an unselected atom, use it as temporary menu target.
+                                // - if clicking a selected atom or empty space, act on current selection.
+                                let ray = self.camera.ray_from_screen(click_pos, size);
+                                let temp_atom = pick_atom(&self.structure, ray, 0.65)
+                                    .map(|(id, _)| id)
+                                    .filter(|id| !self.selection.contains(*id));
+                                let screen_pos = pointer_screen
+                                    .unwrap_or_else(|| egui::pos2(rect.left() + click_pos.x, rect.top() + click_pos.y));
+                                self.context_menu = Some(ContextMenuState {
+                                    screen_pos,
+                                    temp_atom,
+                                });
+                            }
+                            GestureAction::None => {}
+                        }
+                    }
+
+                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y.abs() > 0.0 && response.hovered() {
+                        let anchor = pointer_pos.and_then(|pos| {
+                            let ray = self.camera.ray_from_screen(pos, size);
+                            pick_atom(&self.structure, ray, 0.65).map(|(_, hit)| hit)
+                        });
+                        let factor = (1.0 - scroll_y * 0.002).clamp(0.5, 1.5);
+                        self.camera.zoom_toward(factor, anchor);
+                    }
+                }
+
+                let ppp = ctx.pixels_per_point();
+                let phys_w = (rect.width() * ppp).round().max(1.0) as u32;
+                let phys_h = (rect.height() * ppp).round().max(1.0) as u32;
+                let aspect = rect.width() / rect.height().max(1.0);
+
+                let (atoms, bonds, ribbon) = if self.instances_dirty {
+                    self.instances_dirty = false;
+                    let preview_set: Option<HashSet<AtomId>> = if let Some(s) = &self.geom_edit {
+                        Some(s.movable_atoms.iter().copied().collect())
+                    } else if self.pocket_preview_active {
+                        Some(self.pocket_preview_atoms.clone())
+                    } else {
+                        None
+                    };
+                    let (a, b) = build_styled_scene(
+                        &self.structure,
+                        &self.selection,
+                        &self.qmmm,
+                        self.hovered_atom,
+                        preview_set.as_ref(),
+                        &self.display,
+                    );
+                    let r = build_cartoon_mesh(&self.structure, &self.display);
+                    (Some(a), Some(b), Some(r))
+                } else {
+                    (None, None, None)
+                };
+
+                let callback = egui_wgpu::Callback::new_paint_callback(
+                    rect,
+                    ViewportRenderCallback {
+                        width: phys_w,
+                        height: phys_h,
+                        camera: CameraUniform::from_camera(&self.camera, aspect),
+                        clear_color: self.render_export.viewport_bg.clear_color(),
+                        atoms,
+                        bonds,
+                        ribbon,
+                        pending_export: self.pending_png_export.take(),
+                    },
+                );
+                ui.painter().add(callback);
+
+                // Draw ordered selection badges (1..N) over selected atoms.
+                for (idx, &atom_id) in self.selection.ordered().iter().enumerate() {
+                    if let Some(atom) = self.structure.atom(atom_id) {
+                        if let Some(pos) = self.project_to_screen(atom.position, rect) {
+                            let badge = pos + egui::vec2(12.0, -12.0);
+                            ui.painter().circle_filled(
+                                badge,
+                                9.0,
+                                egui::Color32::from_rgba_unmultiplied(245, 200, 40, 230),
+                            );
+                            ui.painter().text(
+                                badge,
+                                egui::Align2::CENTER_CENTER,
+                                format!("{}", idx + 1),
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::BLACK,
+                            );
+                        }
+                    }
+                }
+            });
+    }
+}
+
+impl eframe::App for OrcaViewApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_shortcuts(ctx);
+        self.tick_vibration_animation(ctx);
+
+        // Poll completion of any GPU offscreen PNG export queued on the previous frame.
+        if let Ok(mut slot) = self.export_result_slot.lock() {
+            if let Some(res) = slot.take() {
+                match res {
+                    Ok(msg) => self.status_hint = msg,
+                    Err(err) => self.status_hint = format!("PNG 导出失败: {err}"),
+                }
+            }
+        }
+
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                .collect()
+        });
+        if let Some(path) = dropped.into_iter().next() {
+            *self = Self::new(Some(path));
+        }
+
+        self.draw_menu_bar(ctx);
+        self.draw_toolbar(ctx);
+        self.draw_status_bar(ctx);
+        self.draw_viewport(ctx);
+        self.draw_qmmm_panel(ctx);
+        self.draw_job_setup_panel(ctx);
+        self.draw_results_panel(ctx);
+        self.draw_render_export_panel(ctx);
+        self.draw_geom_edit_panel(ctx);
+        self.draw_context_menu(ctx);
+    }
+}

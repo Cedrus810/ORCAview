@@ -1,0 +1,11 @@
+REMARK  ORCAview synthetic mini pocket sample (2 chains with same resSeq, Zn, ligand, water)
+ATOM      1  CA  HIS A  57      -2.100   1.800   0.000  1.00  1.00           C
+ATOM      2  CB  HIS A  57      -1.200   1.200   0.950  1.00  1.00           C
+ATOM      3  NE2 HIS A  57      -0.400   0.600   1.600  1.00  1.00           N
+ATOM      4  CA  ASP B  57       2.100  -1.800   0.000  1.00  1.00           C
+ATOM      5  OD1 ASP B  57       1.100  -0.900   0.600  1.00  1.00           O
+HETATM    6 ZN    ZN A 301       0.000   0.000   0.000  1.00  1.00          ZN
+HETATM    7  C1  LIG A 401       0.200   1.600  -1.400  1.00  1.00           C
+HETATM    8  O1  LIG A 401       0.100   0.700  -2.200  1.00  1.00           O
+HETATM    9  O   HOH A 508      -1.800  -0.800  -1.200  1.00  0.00           O
+END

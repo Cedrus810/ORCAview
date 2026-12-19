@@ -1,0 +1,210 @@
+use std::collections::BTreeMap;
+
+use glam::Vec3;
+
+use crate::io::IoError;
+use crate::{Atom, AtomId, Element, ResidueKey, SecondaryStructure, Structure};
+
+/// Minimal fixed-column PDB parser that preserves model, chain, resSeq, iCode,
+/// altLoc, occupancy, and B-factor (tempFactor).
+pub fn parse_pdb(input: &str, title: impl Into<String>) -> Result<Structure, IoError> {
+    let mut structure = Structure::new(title);
+    let mut current_model: u32 = 1;
+
+    for (line_idx, line) in input.lines().enumerate() {
+        if line.starts_with("MODEL") {
+            if let Ok(m) = line[5..].trim().parse::<u32>() {
+                current_model = m;
+            }
+            continue;
+        }
+        // Standard PDB HELIX record: initChainID (col 20), initSeqNum (22..25), endSeqNum (34..37).
+        if line.starts_with("HELIX ") && line.len() >= 37 {
+            let chain = slice_trim(line, 19, 20);
+            if let (Ok(start), Ok(end)) = (
+                slice_trim(line, 21, 25).parse::<i32>(),
+                slice_trim(line, 33, 37).parse::<i32>(),
+            ) {
+                for r in start..=end {
+                    structure
+                        .secondary_structure
+                        .insert((chain.to_string(), r), SecondaryStructure::Helix);
+                }
+            }
+            continue;
+        }
+        // Standard PDB SHEET record: initChainID (col 22), initSeqNum (23..26), endSeqNum (34..37).
+        if line.starts_with("SHEET ") && line.len() >= 37 {
+            let chain = slice_trim(line, 21, 22);
+            if let (Ok(start), Ok(end)) = (
+                slice_trim(line, 22, 26).parse::<i32>(),
+                slice_trim(line, 33, 37).parse::<i32>(),
+            ) {
+                for r in start..=end {
+                    structure
+                        .secondary_structure
+                        .insert((chain.to_string(), r), SecondaryStructure::Sheet);
+                }
+            }
+            continue;
+        }
+        let is_atom = line.starts_with("ATOM  ");
+        let is_hetatm = line.starts_with("HETATM");
+        if !is_atom && !is_hetatm {
+            continue;
+        }
+        if line.len() < 54 {
+            return Err(IoError::Parse {
+                line: line_idx + 1,
+                message: "ATOM/HETATM record shorter than 54 columns".into(),
+            });
+        }
+
+        let name = slice_trim(line, 12, 16).to_string();
+        let alt_loc = slice_char(line, 16);
+        let res_name = slice_trim(line, 17, 20).to_string();
+        let chain_id = slice_trim(line, 21, 22).to_string();
+        let res_seq: i32 = slice_trim(line, 22, 26).parse().unwrap_or(0);
+        let ins_code = slice_char(line, 26);
+
+        let x = parse_f32(line, 30, 38, line_idx + 1)?;
+        let y = parse_f32(line, 38, 46, line_idx + 1)?;
+        let z = parse_f32(line, 46, 54, line_idx + 1)?;
+        let occupancy = parse_f32_opt(line, 54, 60).unwrap_or(1.0);
+        let temp_factor = parse_f32_opt(line, 60, 66).unwrap_or(0.0);
+
+        let elem_str = slice_trim(line, 76, 78);
+        let element = if !elem_str.is_empty() {
+            Element::from_symbol(elem_str)
+        } else {
+            // Fallback: infer from atom name prefix.
+            let prefix: String = name.chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect();
+            Element::from_symbol(&prefix)
+                .or_else(|| prefix.chars().next().and_then(|c| Element::from_symbol(&c.to_string())))
+        }
+        .unwrap_or(Element::C);
+
+        structure.add_atom(Atom {
+            id: AtomId(0),
+            element,
+            position: Vec3::new(x, y, z),
+            name,
+            residue: Some(ResidueKey {
+                model: current_model,
+                chain_id,
+                res_seq,
+                ins_code,
+                res_name,
+            }),
+            alt_loc,
+            occupancy,
+            temp_factor,
+            is_hetatm,
+        });
+    }
+
+    if structure.bonds.is_empty() && structure.atom_count() > 1 {
+        structure.infer_covalent_bonds();
+    }
+    if structure.secondary_structure.is_empty() {
+        assign_secondary_structure_from_ca(&mut structure);
+    }
+
+    Ok(structure)
+}
+
+/// Lightweight CA-geometry fallback for PDBs without HELIX/SHEET header records.
+fn assign_secondary_structure_from_ca(structure: &mut Structure) {
+    let mut chains: BTreeMap<String, Vec<(i32, Vec3)>> = BTreeMap::new();
+    for atom in structure.atoms() {
+        if !atom.is_hetatm && atom.name.eq_ignore_ascii_case("CA") {
+            if let Some(res) = &atom.residue {
+                chains
+                    .entry(res.chain_id.clone())
+                    .or_default()
+                    .push((res.res_seq, atom.position));
+            }
+        }
+    }
+
+    for (chain, pts) in chains {
+        if pts.len() < 4 {
+            continue;
+        }
+        for i in 0..(pts.len() - 3) {
+            let d13 = pts[i].1.distance(pts[i + 2].1);
+            let d14 = pts[i].1.distance(pts[i + 3].1);
+            if (4.5..=6.2).contains(&d13) && (4.5..=6.6).contains(&d14) {
+                for &(r, _) in &pts[i..=i + 3] {
+                    structure
+                        .secondary_structure
+                        .insert((chain.clone(), r), SecondaryStructure::Helix);
+                }
+            } else if d13 > 6.3 && d14 > 8.8 {
+                for &(r, _) in &pts[i..=i + 3] {
+                    structure
+                        .secondary_structure
+                        .entry((chain.clone(), r))
+                        .or_insert(SecondaryStructure::Sheet);
+                }
+            }
+        }
+    }
+}
+
+fn slice_trim(s: &str, start: usize, end: usize) -> &str {
+    if start >= s.len() {
+        ""
+    } else {
+        s[start..end.min(s.len())].trim()
+    }
+}
+
+fn slice_char(s: &str, idx: usize) -> Option<char> {
+    s.as_bytes()
+        .get(idx)
+        .map(|&b| b as char)
+        .filter(|&c| c != ' ')
+}
+
+fn parse_f32(s: &str, start: usize, end: usize, line: usize) -> Result<f32, IoError> {
+    slice_trim(s, start, end)
+        .parse::<f32>()
+        .map_err(|_| IoError::Parse {
+            line,
+            message: format!("invalid float in columns {}..{}", start + 1, end),
+        })
+}
+
+fn parse_f32_opt(s: &str, start: usize, end: usize) -> Option<f32> {
+    slice_trim(s, start, end).parse::<f32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_mini_pocket_preserves_chains_and_bfactor() {
+        let pdb = include_str!("../../../../samples/mini_pocket.pdb");
+        let s = parse_pdb(pdb, "mini_pocket").unwrap();
+        assert_eq!(s.atom_count(), 9);
+
+        // Chain A res 57 (HIS) vs Chain B res 57 (ASP) must stay distinct.
+        let his_ca = &s.atoms()[0];
+        let asp_ca = &s.atoms()[3];
+        assert_eq!(his_ca.residue.as_ref().unwrap().chain_id, "A");
+        assert_eq!(his_ca.residue.as_ref().unwrap().res_seq, 57);
+        assert_eq!(asp_ca.residue.as_ref().unwrap().chain_id, "B");
+        assert_eq!(asp_ca.residue.as_ref().unwrap().res_seq, 57);
+
+        // Zn and water HETATM + B-factor preserved.
+        let zn = &s.atoms()[5];
+        assert!(zn.is_hetatm);
+        assert_eq!(zn.element, Element::ZN);
+        assert!((zn.temp_factor - 1.0).abs() < 1e-4);
+
+        let hoh = &s.atoms()[8];
+        assert!((hoh.temp_factor - 0.0).abs() < 1e-4);
+    }
+}

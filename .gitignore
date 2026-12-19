@@ -1,0 +1,13 @@
+/target
+Cargo.lock
+**/*.rs.bk
+*.pdb
+!samples/*.pdb
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db
+orca_jobs/
+exports/
+gemini-code-*.md

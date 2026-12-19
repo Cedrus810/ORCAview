@@ -1,0 +1,15 @@
+[package]
+name = "orcaview-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+env_logger.workspace = true
+glam.workspace = true
+log.workspace = true
+orcaview-core = { path = "../orcaview-core" }
+orcaview-render = { path = "../orcaview-render" }
+wgpu.workspace = true
