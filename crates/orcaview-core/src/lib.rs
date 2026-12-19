@@ -34,8 +34,9 @@ pub use model::{
     StructureVersion,
 };
 pub use orca_job::{
-    CoordMode, DispersionModel, GeomConstraint, IssueSeverity, OrcaGrid, OrcaJobSpec, OrcaSolvation,
-    OrcaTaskType, OrcaValidationIssue, RiApprox, ScanCoordinate, ScanTarget,
+    CoordMode, DispersionModel, ElementBasisOverride, GeomConstraint, IssueSeverity, OrcaGrid,
+    OrcaJobSpec, OrcaSolvation, OrcaTaskType, OrcaValidationIssue, RiApprox, ScanCoordinate,
+    ScanTarget, ScfConvergence, SpinTreatment,
 };
 pub use project::{
     format_export_loss_warning, CameraSnapshot, ProjectFile, PROJECT_SCHEMA_VERSION,

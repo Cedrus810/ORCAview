@@ -14,8 +14,10 @@ pub enum OrcaTaskType {
     Freq,
     OptFreq,
     OptTs,
+    Irc,
     NebTs,
     RelaxedScan,
+    Tddft,
     Goat,
     CompoundOptFreqSp,
     QmmmSp,
@@ -29,8 +31,10 @@ impl OrcaTaskType {
         Self::Freq,
         Self::OptFreq,
         Self::OptTs,
+        Self::Irc,
         Self::NebTs,
         Self::RelaxedScan,
+        Self::Tddft,
         Self::Goat,
         Self::CompoundOptFreqSp,
         Self::QmmmSp,
@@ -44,8 +48,10 @@ impl OrcaTaskType {
             Self::Freq => "频率计算 (Freq)",
             Self::OptFreq => "优化 + 频率 (Opt Freq)",
             Self::OptTs => "过渡态优化 (OptTS)",
+            Self::Irc => "反应路径 (IRC)",
             Self::NebTs => "过渡态搜索 (NEB-TS)",
             Self::RelaxedScan => "柔性扫描 (Opt + Scan)",
+            Self::Tddft => "激发态 / UV-Vis (TDDFT)",
             Self::Goat => "全局构象搜索 (GOAT)",
             Self::CompoundOptFreqSp => "多步复合 (%compound OptFreq→SP)",
             Self::QmmmSp => "QM/MM 单点 (QMMM)",
@@ -83,14 +89,92 @@ impl OrcaTaskType {
                 }
             }
             Self::OptTs => "OptTS",
+            Self::Irc => "IRC",
             Self::NebTs => "NEB-TS",
             Self::RelaxedScan => "Opt",
+            Self::Tddft => "SP",
             Self::Goat => "GOAT",
             Self::CompoundOptFreqSp => "",
             Self::QmmmSp => "QMMM",
             Self::QmmmOpt => "QMMM Opt",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpinTreatment {
+    #[default]
+    Auto,
+    Rks,
+    Uks,
+}
+
+impl SpinTreatment {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Rks, Self::Uks];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动 (ORCA 默认)",
+            Self::Rks => "闭壳层 (RKS / RHF)",
+            Self::Uks => "开壳层 (UKS / UHF)",
+        }
+    }
+
+    pub fn keyword(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Rks => Some("RKS"),
+            Self::Uks => Some("UKS"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScfConvergence {
+    Normal,
+    #[default]
+    Tight,
+    VeryTight,
+    SlowConv,
+    VerySlowConv,
+}
+
+impl ScfConvergence {
+    pub const ALL: &'static [Self] = &[
+        Self::Normal,
+        Self::Tight,
+        Self::VeryTight,
+        Self::SlowConv,
+        Self::VerySlowConv,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "NormalSCF",
+            Self::Tight => "TightSCF (推荐)",
+            Self::VeryTight => "VeryTightSCF",
+            Self::SlowConv => "TightSCF SlowConv (难收敛)",
+            Self::VerySlowConv => "TightSCF VerySlowConv",
+        }
+    }
+
+    pub fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Normal => &["NormalSCF"],
+            Self::Tight => &["TightSCF"],
+            Self::VeryTight => &["VeryTightSCF"],
+            Self::SlowConv => &["TightSCF", "SlowConv"],
+            Self::VerySlowConv => &["TightSCF", "VerySlowConv"],
+        }
+    }
+}
+
+/// Per-element basis / ECP override emitted in `%basis ... end` (essential for transition metals).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementBasisOverride {
+    pub element: String,
+    pub gto: String,
+    pub ecp: String,
 }
 
 /// ORCA dispersion correction options.
@@ -404,6 +488,26 @@ pub struct OrcaJobSpec {
     pub ri_approx: RiApprox,
     pub grid: OrcaGrid,
     pub tight_scf: bool,
+    #[serde(default)]
+    pub spin_treatment: SpinTreatment,
+    #[serde(default)]
+    pub scf_convergence: ScfConvergence,
+    #[serde(default)]
+    pub scf_max_iter: u32,
+    #[serde(default)]
+    pub mo_read_gbw: String,
+    #[serde(default)]
+    pub element_basis_overrides: Vec<ElementBasisOverride>,
+    #[serde(default)]
+    pub tddft_nroots: u32,
+    #[serde(default)]
+    pub tddft_tda: bool,
+    #[serde(default)]
+    pub tddft_triplets: bool,
+    #[serde(default)]
+    pub tddft_iroot: u32,
+    #[serde(default)]
+    pub irc_max_iter: u32,
     pub numerical_freq: bool,
     pub ts_calc_hess: bool,
     pub ts_recalc_hess: u32,
@@ -436,6 +540,16 @@ impl Default for OrcaJobSpec {
             ri_approx: RiApprox::Auto,
             grid: OrcaGrid::Default,
             tight_scf: true,
+            spin_treatment: SpinTreatment::Auto,
+            scf_convergence: ScfConvergence::Tight,
+            scf_max_iter: 0,
+            mo_read_gbw: String::new(),
+            element_basis_overrides: Vec::new(),
+            tddft_nroots: 10,
+            tddft_tda: true,
+            tddft_triplets: false,
+            tddft_iroot: 0,
+            irc_max_iter: 30,
             numerical_freq: false,
             ts_calc_hess: true,
             ts_recalc_hess: 0,
@@ -859,8 +973,18 @@ impl OrcaJobSpec {
         if let Some(grid_kw) = self.grid.keyword() {
             kw.push(grid_kw.to_string());
         }
-        if self.tight_scf && !method_trimmed.to_ascii_lowercase().starts_with("xtb") {
-            kw.push("TightSCF".into());
+        if !method_trimmed.to_ascii_lowercase().starts_with("xtb") {
+            if let Some(spin_kw) = self.spin_treatment.keyword() {
+                kw.push(spin_kw.to_string());
+            }
+            if self.tight_scf || self.scf_convergence != ScfConvergence::Normal {
+                for &k in self.scf_convergence.keywords() {
+                    kw.push(k.to_string());
+                }
+            }
+        }
+        if !self.mo_read_gbw.trim().is_empty() {
+            kw.push("MORead".into());
         }
 
         match &self.solvation {
@@ -885,6 +1009,61 @@ impl OrcaJobSpec {
             lines.push(format!("%pal nprocs {} end", self.nprocs));
         }
         lines.push(format!("%maxcore {}", self.maxcore_mb.max(128)));
+
+        // 2b. `%moinp` for GBW restart
+        if !self.mo_read_gbw.trim().is_empty() {
+            lines.push(format!("%moinp \"{}\"", self.mo_read_gbw.trim()));
+        }
+
+        // 2c. `%scf` block when custom MaxIter is specified
+        if self.scf_max_iter > 0 {
+            lines.push(String::new());
+            lines.push("%scf".into());
+            lines.push(format!("  MaxIter {}", self.scf_max_iter));
+            lines.push("end".into());
+        }
+
+        // 2d. `%basis` block for per-element basis & ECP (transition metals)
+        if !self.element_basis_overrides.is_empty() {
+            lines.push(String::new());
+            lines.push("%basis".into());
+            for ov in &self.element_basis_overrides {
+                let el = ov.element.trim();
+                if el.is_empty() {
+                    continue;
+                }
+                if !ov.gto.trim().is_empty() {
+                    lines.push(format!("  NewGTO \"{el}\" \"{}\" end", ov.gto.trim()));
+                }
+                if !ov.ecp.trim().is_empty() {
+                    lines.push(format!("  NewECP \"{el}\" \"{}\" end", ov.ecp.trim()));
+                }
+            }
+            lines.push("end".into());
+        }
+
+        // 2e. `%tddft` block
+        if self.task == OrcaTaskType::Tddft {
+            lines.push(String::new());
+            lines.push("%tddft".into());
+            lines.push(format!("  NRoots {}", self.tddft_nroots.clamp(1, 200)));
+            lines.push(format!("  TDA {}", if self.tddft_tda { "true" } else { "false" }));
+            if self.tddft_triplets {
+                lines.push("  Triplets true".into());
+            }
+            if self.tddft_iroot > 0 {
+                lines.push(format!("  IRoot {}", self.tddft_iroot));
+            }
+            lines.push("end".into());
+        }
+
+        // 2f. `%irc` block
+        if self.task == OrcaTaskType::Irc {
+            lines.push(String::new());
+            lines.push("%irc".into());
+            lines.push(format!("  MaxIter {}", self.irc_max_iter.clamp(5, 200)));
+            lines.push("end".into());
+        }
 
         // 3. `%cpcm` block for SMD
         if let OrcaSolvation::Smd { solvent } = &self.solvation {

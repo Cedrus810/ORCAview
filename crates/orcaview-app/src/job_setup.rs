@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use orcaview_core::{
-    AtomId, CoordMode, DispersionModel, GeomConstraint, IssueSeverity, Measurement, OrcaGrid,
-    OrcaJobSpec, OrcaSolvation, OrcaTaskType, RiApprox, ScanCoordinate, ScanTarget,
+    AtomId, CoordMode, DispersionModel, ElementBasisOverride, GeomConstraint, IssueSeverity,
+    Measurement, OrcaGrid, OrcaJobSpec, OrcaSolvation, OrcaTaskType, RiApprox, ScanCoordinate,
+    ScanTarget, ScfConvergence, SpinTreatment,
 };
 
 use crate::app::OrcaViewApp;
@@ -404,7 +405,48 @@ impl OrcaViewApp {
                 });
         });
 
-        ui.checkbox(&mut self.orca_job.tight_scf, "TightSCF（推荐用于优化/频率）");
+        ui.horizontal(|ui| {
+            ui.label("自旋处理");
+            egui::ComboBox::from_id_salt("orca_spin_combo")
+                .selected_text(self.orca_job.spin_treatment.label())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for &sp in SpinTreatment::ALL {
+                        ui.selectable_value(&mut self.orca_job.spin_treatment, sp, sp.label());
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("SCF 收敛");
+            egui::ComboBox::from_id_salt("orca_scf_conv_combo")
+                .selected_text(self.orca_job.scf_convergence.label())
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    for &sc in ScfConvergence::ALL {
+                        if ui
+                            .selectable_value(&mut self.orca_job.scf_convergence, sc, sc.label())
+                            .changed()
+                        {
+                            self.orca_job.tight_scf = sc != ScfConvergence::Normal;
+                        }
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("SCF MaxIter (0=默认)");
+            ui.add(egui::DragValue::new(&mut self.orca_job.scf_max_iter).range(0..=1000));
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("GBW 续算 (%moinp)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.orca_job.mo_read_gbw)
+                    .desired_width(160.0)
+                    .hint_text("留空关闭，如 prev.gbw"),
+            );
+        });
 
         // Task-specific options
         match self.orca_job.task {
@@ -427,6 +469,34 @@ impl OrcaViewApp {
                         egui::DragValue::new(&mut self.orca_job.ts_recalc_hess)
                             .range(0..=50),
                     );
+                });
+            }
+            OrcaTaskType::Irc => {
+                ui.separator();
+                ui.label(egui::RichText::new("IRC 反应路径选项").strong());
+                ui.horizontal(|ui| {
+                    ui.label("最大步数 (MaxIter)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.orca_job.irc_max_iter).range(5..=200),
+                    );
+                });
+            }
+            OrcaTaskType::Tddft => {
+                ui.separator();
+                ui.label(egui::RichText::new("TDDFT 激发态 / UV-Vis 选项").strong());
+                ui.horizontal(|ui| {
+                    ui.label("激发态数 (NRoots)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.orca_job.tddft_nroots).range(1..=200),
+                    );
+                    ui.label("优化态 (IRoot, 0=不优化)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.orca_job.tddft_iroot).range(0..=50),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.orca_job.tddft_tda, "TDA 近似 (推荐)");
+                    ui.checkbox(&mut self.orca_job.tddft_triplets, "包含三重态 (Triplets)");
                 });
             }
             OrcaTaskType::NebTs => {
@@ -696,6 +766,69 @@ impl OrcaViewApp {
         }
 
         ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("分元素基组与赝势 (%basis NewGTO / NewECP)").strong());
+            if ui.small_button("自动检测金属").clicked() {
+                let mut existing: std::collections::HashSet<String> = self
+                    .orca_job
+                    .element_basis_overrides
+                    .iter()
+                    .map(|o| o.element.to_ascii_uppercase())
+                    .collect();
+                let mut added = 0usize;
+                for atom in self.structure.atoms() {
+                    if atom.element.is_metal() {
+                        let sym = atom.element.symbol().to_string();
+                        if existing.insert(sym.to_ascii_uppercase()) {
+                            let ecp = if atom.element.0 >= 37 {
+                                "def2-ECP".to_string()
+                            } else {
+                                String::new()
+                            };
+                            self.orca_job.element_basis_overrides.push(ElementBasisOverride {
+                                element: sym,
+                                gto: "def2-TZVP".into(),
+                                ecp,
+                            });
+                            added += 1;
+                        }
+                    }
+                }
+                if added == 0 {
+                    self.status_hint = "当前分子中未检测到需要新增的金属元素".into();
+                }
+            }
+            if ui.small_button("+ 手动添加").clicked() {
+                self.orca_job.element_basis_overrides.push(ElementBasisOverride {
+                    element: "Fe".into(),
+                    gto: "def2-TZVP".into(),
+                    ecp: String::new(),
+                });
+            }
+        });
+        let mut remove_ov: Option<usize> = None;
+        for (idx, ov) in self.orca_job.element_basis_overrides.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label("元素");
+                ui.add(egui::TextEdit::singleline(&mut ov.element).desired_width(36.0));
+                ui.label("GTO");
+                ui.add(egui::TextEdit::singleline(&mut ov.gto).desired_width(88.0));
+                ui.label("ECP");
+                ui.add(
+                    egui::TextEdit::singleline(&mut ov.ecp)
+                        .desired_width(82.0)
+                        .hint_text("可选"),
+                );
+                if ui.small_button("×").clicked() {
+                    remove_ov = Some(idx);
+                }
+            });
+        }
+        if let Some(i) = remove_ov {
+            self.orca_job.element_basis_overrides.remove(i);
+        }
+
+        ui.separator();
         ui.label(egui::RichText::new("追加 Simple Input 关键字（附加到 ! 行末尾）").strong());
         ui.add(
             egui::TextEdit::singleline(&mut self.orca_job.extra_keywords)
@@ -712,5 +845,39 @@ impl OrcaViewApp {
                 .desired_width(f32::INFINITY)
                 .hint_text("%scf\n  MaxIter 250\nend"),
         );
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("QM 模板预设 (.json)");
+            if ui.small_button("保存模板").clicked() {
+                let path = PathBuf::from(format!(
+                    "./orca_jobs/{}_preset.json",
+                    self.orca_job.sanitized_job_name()
+                ));
+                match self.orca_job.save_json(&path) {
+                    Ok(()) => {
+                        self.status_hint = format!("已保存 QM 模板: {}", path.display());
+                    }
+                    Err(err) => {
+                        self.status_hint = format!("保存模板失败: {err}");
+                    }
+                }
+            }
+            if ui.small_button("载入模板").clicked() {
+                let path = PathBuf::from(format!(
+                    "./orca_jobs/{}_preset.json",
+                    self.orca_job.sanitized_job_name()
+                ));
+                match OrcaJobSpec::load_json(&path) {
+                    Ok(loaded) => {
+                        self.orca_job = loaded;
+                        self.status_hint = format!("已载入 QM 模板: {}", path.display());
+                    }
+                    Err(err) => {
+                        self.status_hint = format!("载入模板失败: {err}");
+                    }
+                }
+            }
+        });
     }
 }
