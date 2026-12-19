@@ -534,6 +534,9 @@ impl OrcaViewApp {
                     );
                 });
                 ui.small("ℹ Step 1 自动使用上方优化+频率方法，Step 2 直接继承优化后构型做高精度单点。");
+                if ui.button("打开完整 %compound 循环/分支编辑器 →").clicked() {
+                    self.show_compound_panel = true;
+                }
             }
             OrcaTaskType::Goat => {
                 ui.separator();

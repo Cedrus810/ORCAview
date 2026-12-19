@@ -5,10 +5,10 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{Vec2, Vec3};
 use orcaview_core::{
-    camera::pick_atom, hill_formula, io, parse_selection_query, AtomId, BondOrder, EditDelta,
-    Element, FragmentPreset, GeomEditKind, GeomEditSession, Measurement, OrcaJobSpec,
-    OrcaQmmmJobSpec, QmmmPartition, Selection, SelectionQuery, Structure, TrackballCamera,
-    UndoStack,
+    camera::pick_atom, hill_formula, io, parse_selection_query, AtomId, BondOrder,
+    CompoundWorkflow, EditDelta, Element, FragmentPreset, GeomEditKind, GeomEditSession,
+    Measurement, OrcaJobSpec, OrcaQmmmJobSpec, QmmmPartition, Selection, SelectionQuery, Structure,
+    TrackballCamera, UndoStack,
 };
 use orcaview_render::{
     build_cartoon_mesh, build_styled_scene, default_display_for, AtomInstance, BondInstance,
@@ -145,6 +145,7 @@ pub struct OrcaViewApp {
     pub qmmm: QmmmPartition,
     pub orca_job: OrcaJobSpec,
     pub qmmm_job: OrcaQmmmJobSpec,
+    pub compound_workflow: CompoundWorkflow,
     pub undo: UndoStack,
     pub camera: TrackballCamera,
     pub display: DisplaySettings,
@@ -158,6 +159,7 @@ pub struct OrcaViewApp {
     pub geom_edit: Option<GeomEditSession>,
     pub show_qmmm_panel: bool,
     pub show_qmmm_job_generator: bool,
+    pub show_compound_panel: bool,
     pub show_job_setup: bool,
     pub job_setup_tab: JobSetupTab,
     pub job_export_dir: String,
@@ -316,6 +318,7 @@ impl OrcaViewApp {
             qmmm: QmmmPartition::new(),
             orca_job,
             qmmm_job,
+            compound_workflow: CompoundWorkflow::default(),
             undo: UndoStack::default(),
             camera,
             display,
@@ -326,6 +329,7 @@ impl OrcaViewApp {
             geom_edit: None,
             show_qmmm_panel: false,
             show_qmmm_job_generator: false,
+            show_compound_panel: false,
             show_job_setup: false,
             job_setup_tab: JobSetupTab::Method,
             job_export_dir: "./orca_jobs".into(),
@@ -409,6 +413,8 @@ impl OrcaViewApp {
         } else if self.show_results_panel {
             self.stop_vibration_animation();
             self.show_results_panel = false;
+        } else if self.show_compound_panel {
+            self.show_compound_panel = false;
         } else if self.show_qmmm_job_generator {
             self.show_qmmm_job_generator = false;
         } else if self.show_qmmm_panel {
@@ -606,6 +612,10 @@ impl OrcaViewApp {
                     }
                     if ui.button("QM/MM 任务生成器...").clicked() {
                         self.show_qmmm_job_generator = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("%compound 循环/脚本工作流...").clicked() {
+                        self.show_compound_panel = true;
                         ui.close_menu();
                     }
                 });
@@ -1800,6 +1810,7 @@ impl eframe::App for OrcaViewApp {
         self.draw_viewport(ctx);
         self.draw_qmmm_panel(ctx);
         self.draw_qmmm_job_generator_panel(ctx);
+        self.draw_compound_panel(ctx);
         self.draw_builder_panel(ctx);
         self.draw_geometry_panel(ctx);
         self.draw_job_setup_panel(ctx);

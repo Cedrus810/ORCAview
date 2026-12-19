@@ -1,5 +1,6 @@
 pub mod builder;
 pub mod camera;
+pub mod compound;
 pub mod element;
 pub mod geom_edit;
 pub mod geometry_report;
@@ -19,6 +20,7 @@ pub use builder::{
     rotate_atoms_around_centroid, translate_atoms, FragmentPreset,
 };
 pub use camera::{Ray, TrackballCamera};
+pub use compound::{CompoundNode, CompoundWorkflow};
 pub use element::Element;
 pub use geom_edit::{GeomEditError, GeomEditKind, GeomEditSession};
 pub use geometry_report::{
