@@ -68,6 +68,11 @@ impl egui_wgpu::CallbackTrait for ViewportRenderCallback {
                 iso_ref,
             );
             if let Some(exp) = &self.pending_export {
+                let ov_opt = if exp.overlays.is_empty() {
+                    None
+                } else {
+                    Some((&exp.raw_camera, exp.overlays.as_slice()))
+                };
                 let res = gpu
                     .render_offscreen_png(
                         device,
@@ -76,6 +81,7 @@ impl egui_wgpu::CallbackTrait for ViewportRenderCallback {
                         exp.height,
                         &exp.camera,
                         exp.clear_color,
+                        ov_opt,
                         &exp.output_path,
                     )
                     .map(|()| {

@@ -5,6 +5,7 @@ use orcaview_core::TrackballCamera;
 
 use crate::cartoon::RibbonVertex;
 use crate::instances::{AtomInstance, BondInstance};
+use crate::overlay_raster::{composite_overlays_on_rgba, ExportOverlay};
 use crate::png_export::write_rgba_png;
 use crate::renderer::IsoVertex;
 
@@ -24,6 +25,14 @@ pub struct RaytraceConfig {
     pub ao_strength: f32,
     /// PyMOL-style publication silhouette/crease outline intensity (0.0 = off, 0.7 = crisp).
     pub outline_strength: f32,
+    /// Key light azimuth angle in camera space (degrees, default 30°).
+    pub light_azimuth_deg: f32,
+    /// Key light elevation angle in camera space (degrees, default 40°).
+    pub light_elevation_deg: f32,
+    /// Specular highlight intensity (0.05 = matte chalk, 0.36 = studio, 0.65 = glossy).
+    pub specular_strength: f32,
+    /// Specular shininess exponent (16 = soft, 48 = standard, 96 = sharp glossy).
+    pub shininess: f32,
 }
 
 impl Default for RaytraceConfig {
@@ -39,6 +48,10 @@ impl Default for RaytraceConfig {
             ao_radius: 4.5,
             ao_strength: 0.60,
             outline_strength: 0.55,
+            light_azimuth_deg: 28.0,
+            light_elevation_deg: 36.0,
+            specular_strength: 0.36,
+            shininess: 48.0,
         }
     }
 }
@@ -560,9 +573,13 @@ pub fn raytrace_to_png(
     scene: &RaytraceScene,
     camera: &TrackballCamera,
     config: &RaytraceConfig,
+    overlays: &[ExportOverlay],
     output_path: &Path,
 ) -> Result<(), String> {
-    let rgba = raytrace_to_rgba(scene, camera, config);
+    let mut rgba = raytrace_to_rgba(scene, camera, config);
+    if !overlays.is_empty() {
+        composite_overlays_on_rgba(&mut rgba, config.width, config.height, camera, overlays);
+    }
     write_rgba_png(output_path, config.width, config.height, &rgba)
         .map_err(|e| format!("PNG 写入失败: {e}"))
 }
@@ -588,8 +605,13 @@ pub fn raytrace_to_rgba(
     let ortho_half_h = camera.distance * half_h;
     let ortho_half_w = ortho_half_h * aspect;
 
-    // Camera-attached studio key & fill lights (PyMOL / ChimeraX look)
-    let key_dir = (right * 0.35 + up * 0.55 - forward * 0.75).normalize_or_zero();
+    // Camera-attached studio key & fill lights driven by user azimuth / elevation
+    let az = config.light_azimuth_deg.to_radians();
+    let el = config.light_elevation_deg.to_radians();
+    let key_dir = (right * (az.sin() * el.cos())
+        + up * el.sin()
+        - forward * (az.cos() * el.cos()))
+    .normalize_or_zero();
     let fill_dir = (-right * 0.45 - up * 0.25 - forward * 0.50).normalize_or_zero();
 
     let ssaa = config.ssaa_grid.clamp(1, 4) as usize;
@@ -783,7 +805,11 @@ fn shade_hit(
     let diff_key = n.dot(key_dir).max(0.0);
     let diff_fill = n.dot(fill_dir).max(0.0) * 0.24;
     let half_vec = (key_dir + view_dir).normalize_or_zero();
-    let spec = n.dot(half_vec).max(0.0).powf(48.0) * 0.36;
+    let spec = n
+        .dot(half_vec)
+        .max(0.0)
+        .powf(config.shininess.clamp(4.0, 160.0))
+        * config.specular_strength.clamp(0.0, 1.2);
 
     // 1. Ray-traced direct shadow
     let mut shadow_factor = 1.0_f32;

@@ -38,6 +38,8 @@ pub struct DisplaySettings {
     pub scope: QmmmViewScope,
     pub show_solvent: bool,
     pub show_cartoon: bool,
+    pub atom_scale: f32,
+    pub bond_scale: f32,
 }
 
 impl Default for DisplaySettings {
@@ -47,6 +49,8 @@ impl Default for DisplaySettings {
             scope: QmmmViewScope::AllEnvironment,
             show_solvent: true,
             show_cartoon: true,
+            atom_scale: 1.0,
+            bond_scale: 1.0,
         }
     }
 }
@@ -60,6 +64,8 @@ pub fn default_display_for(structure: &Structure) -> DisplaySettings {
             scope: QmmmViewScope::AllEnvironment,
             show_solvent: false,
             show_cartoon: true,
+            atom_scale: 1.0,
+            bond_scale: 1.0,
         }
     } else {
         DisplaySettings::default()
@@ -156,13 +162,15 @@ pub fn build_styled_scene(
     let mut atom_instances = Vec::new();
     let mut visible_radii: std::collections::HashMap<AtomId, f32> = std::collections::HashMap::new();
 
+    let atom_scale = settings.atom_scale.clamp(0.4, 2.2);
+    let bond_scale = settings.bond_scale.clamp(0.4, 2.2);
     for atom in structure.atoms() {
         let Some((sphere_r, bond_r)) =
             atom_visible_as_stick(atom, qmmm, selection, preview_atoms, settings)
         else {
             continue;
         };
-        visible_radii.insert(atom.id, bond_r);
+        visible_radii.insert(atom.id, bond_r * bond_scale);
 
         let mut flags = 0u32;
         if selection.contains(atom.id) {
@@ -196,7 +204,7 @@ pub fn build_styled_scene(
 
         atom_instances.push(AtomInstance {
             position: atom.position.to_array(),
-            radius: sphere_r,
+            radius: sphere_r * atom_scale,
             color,
             flags,
         });

@@ -59,6 +59,7 @@ impl OrcaViewApp {
     /// Attach a functional group or ring fragment to the first selected atom (or freely if none).
     pub fn attach_fragment_undoable(&mut self, preset: FragmentPreset) {
         let before = self.structure.clone();
+        let was_empty = before.atom_count() == 0;
         let target = self.selection.ordered().first().copied();
         let created = attach_fragment(&mut self.structure, target, preset);
         if !created.is_empty() {
@@ -68,7 +69,7 @@ impl OrcaViewApp {
                 before,
                 after,
             });
-            if before.atom_count() == 0 {
+            if was_empty {
                 self.camera.frame_structure(&self.structure);
             }
             self.selection.clear();
@@ -80,6 +81,7 @@ impl OrcaViewApp {
     /// Add a single atom freely or bonded to the selected atom.
     pub fn add_element_undoable(&mut self, element: Element) {
         let before = self.structure.clone();
+        let was_empty = before.atom_count() == 0;
         let target = self.selection.ordered().first().copied();
         let new_id = add_single_atom(&mut self.structure, target, element);
         let after = self.structure.clone();
@@ -88,7 +90,7 @@ impl OrcaViewApp {
             before,
             after,
         });
-        if before.atom_count() == 0 {
+        if was_empty {
             self.camera.frame_structure(&self.structure);
         }
         self.selection.select_single(new_id);

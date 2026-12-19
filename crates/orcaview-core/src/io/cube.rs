@@ -61,6 +61,48 @@ impl CubeData {
     pub fn is_bipolar(&self) -> bool {
         self.min_value < -1e-4 && self.max_value > 1e-4
     }
+
+    /// Trilinearly sample this scalar field at an arbitrary 3D world position (in Angstroms).
+    /// Used for dual-Cube surface color mapping (e.g., ESP mapped on electron density,
+    /// or sign(lambda2)*rho mapped on RDG/IGM isosurfaces from openMTF).
+    pub fn sample_trilinear_world(&self, world_pos: Vec3) -> Option<f32> {
+        let [nx, ny, nz] = self.dims;
+        if nx < 2 || ny < 2 || nz < 2 {
+            return None;
+        }
+        let basis = glam::Mat3::from_cols(self.axis_x, self.axis_y, self.axis_z);
+        if basis.determinant().abs() < 1e-10 {
+            return None;
+        }
+        let grid = basis.inverse() * (world_pos - self.origin);
+        let fx = grid.x.clamp(0.0, (nx - 1) as f32);
+        let fy = grid.y.clamp(0.0, (ny - 1) as f32);
+        let fz = grid.z.clamp(0.0, (nz - 1) as f32);
+
+        let x0 = (fx.floor() as usize).min(nx - 2);
+        let y0 = (fy.floor() as usize).min(ny - 2);
+        let z0 = (fz.floor() as usize).min(nz - 2);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let tz = fz - z0 as f32;
+
+        let c000 = self.sample(x0, y0, z0);
+        let c100 = self.sample(x0 + 1, y0, z0);
+        let c010 = self.sample(x0, y0 + 1, z0);
+        let c110 = self.sample(x0 + 1, y0 + 1, z0);
+        let c001 = self.sample(x0, y0, z0 + 1);
+        let c101 = self.sample(x0 + 1, y0, z0 + 1);
+        let c011 = self.sample(x0, y0 + 1, z0 + 1);
+        let c111 = self.sample(x0 + 1, y0 + 1, z0 + 1);
+
+        let c00 = c000 + (c100 - c000) * tx;
+        let c10 = c010 + (c110 - c010) * tx;
+        let c01 = c001 + (c101 - c001) * tx;
+        let c11 = c011 + (c111 - c011) * tx;
+        let c0 = c00 + (c10 - c00) * ty;
+        let c1 = c01 + (c11 - c01) * ty;
+        Some(c0 + (c1 - c0) * tz)
+    }
 }
 
 /// Parse an ORCA (`orca_plot`) or Gaussian `.cube` file.

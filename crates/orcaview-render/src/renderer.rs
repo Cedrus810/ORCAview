@@ -1,11 +1,12 @@
 use std::path::Path;
 use bytemuck::{Pod, Zeroable};
-use orcaview_core::IsosurfaceMesh;
+use orcaview_core::{CubeData, IsosurfaceMesh, TrackballCamera};
 use wgpu::util::DeviceExt;
 
 use crate::cartoon::RibbonVertex;
 use crate::instances::{AtomInstance, BondInstance, CameraUniform};
 use crate::mesh::{generate_unit_cylinder, MeshVertex};
+use crate::overlay_raster::{composite_overlays_on_rgba, ExportOverlay};
 use crate::png_export::write_rgba_png;
 
 /// Vertex for translucent 3D molecular orbital / electron density isosurfaces.
@@ -56,6 +57,100 @@ pub fn build_isosurface_vertices(
     }
 
     (verts, idxs)
+}
+
+/// Scientific colormaps for dual-Cube surface property mapping (ESP, NCI/RDG, IGM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceColorMap {
+    /// Classic ESP: negative = red, neutral = white, positive = blue
+    RedWhiteBlue,
+    /// Classic NCI / RDG / IGM (openMTF): attractive = blue, vdW = green, steric = red
+    BlueGreenRed,
+    /// Perceptually uniform Viridis
+    Viridis,
+}
+
+impl SurfaceColorMap {
+    pub const ALL: &'static [Self] = &[Self::RedWhiteBlue, Self::BlueGreenRed, Self::Viridis];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RedWhiteBlue => "ESP 蓝白红 (红负 · 白中 · 蓝正)",
+            Self::BlueGreenRed => "NCI/IGM 蓝绿红 (蓝吸引 · 绿vdW · 红排斥)",
+            Self::Viridis => "Viridis 科学色带",
+        }
+    }
+
+    /// Map normalized `t` in `[0.0, 1.0]` to linear RGB `[r, g, b]`.
+    pub fn sample(self, t: f32) -> [f32; 3] {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::RedWhiteBlue => {
+                if t < 0.5 {
+                    let s = t * 2.0;
+                    lerp3([0.90, 0.14, 0.14], [0.96, 0.96, 0.96], s)
+                } else {
+                    let s = (t - 0.5) * 2.0;
+                    lerp3([0.96, 0.96, 0.96], [0.12, 0.36, 0.94], s)
+                }
+            }
+            Self::BlueGreenRed => {
+                if t < 0.5 {
+                    let s = t * 2.0;
+                    lerp3([0.08, 0.30, 0.95], [0.12, 0.82, 0.32], s)
+                } else {
+                    let s = (t - 0.5) * 2.0;
+                    lerp3([0.12, 0.82, 0.32], [0.92, 0.14, 0.14], s)
+                }
+            }
+            Self::Viridis => {
+                const STOPS: [[f32; 3]; 5] = [
+                    [0.267, 0.005, 0.329],
+                    [0.230, 0.322, 0.546],
+                    [0.128, 0.567, 0.551],
+                    [0.369, 0.789, 0.383],
+                    [0.993, 0.906, 0.144],
+                ];
+                let scaled = t * 4.0;
+                let idx = (scaled.floor() as usize).min(3);
+                let frac = scaled - idx as f32;
+                lerp3(STOPS[idx], STOPS[idx + 1], frac)
+            }
+        }
+    }
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// Build GPU vertices for an isosurface whose vertex colors are trilinearly sampled
+/// from a second property Cube (e.g. ESP on density, or sign(lambda2)*rho on RDG).
+pub fn build_mapped_isosurface_vertices(
+    mesh: &IsosurfaceMesh,
+    color_cube: &CubeData,
+    vmin: f32,
+    vmax: f32,
+    colormap: SurfaceColorMap,
+    opacity: f32,
+) -> (Vec<IsoVertex>, Vec<u32>) {
+    let span = (vmax - vmin).abs().max(1e-6);
+    let mut verts = Vec::with_capacity(mesh.positions.len());
+    for (&p, &n) in mesh.positions.iter().zip(mesh.normals.iter()) {
+        let val = color_cube.sample_trilinear_world(p).unwrap_or(0.0);
+        let t = ((val - vmin) / span).clamp(0.0, 1.0);
+        let rgb = colormap.sample(t);
+        verts.push(IsoVertex {
+            position: p.to_array(),
+            normal: n.to_array(),
+            color: [rgb[0], rgb[1], rgb[2], opacity],
+        });
+    }
+    (verts, mesh.indices.clone())
 }
 
 /// Viewport / export background presets.
@@ -703,6 +798,7 @@ impl SceneGpuResources {
         height: u32,
         camera: &CameraUniform,
         clear_color: [f64; 4],
+        overlays: Option<(&TrackballCamera, &[ExportOverlay])>,
         output_path: &Path,
     ) -> Result<(), String> {
         let w = width.clamp(64, 8192);
@@ -905,6 +1001,10 @@ impl SceneGpuResources {
         }
         drop(mapped);
         readback_buf.unmap();
+
+        if let Some((cam, ovs)) = overlays {
+            composite_overlays_on_rgba(&mut rgba, w, h, cam, ovs);
+        }
 
         write_rgba_png(output_path, w, h, &rgba).map_err(|e| format!("PNG 写入失败: {e}"))
     }
