@@ -7,7 +7,8 @@ use glam::{Vec2, Vec3};
 use orcaview_core::{
     camera::pick_atom, hill_formula, io, parse_selection_query, AtomId, BondOrder, EditDelta,
     Element, FragmentPreset, GeomEditKind, GeomEditSession, Measurement, OrcaJobSpec,
-    QmmmPartition, Selection, SelectionQuery, Structure, TrackballCamera, UndoStack,
+    OrcaQmmmJobSpec, QmmmPartition, Selection, SelectionQuery, Structure, TrackballCamera,
+    UndoStack,
 };
 use orcaview_render::{
     build_cartoon_mesh, build_styled_scene, default_display_for, AtomInstance, BondInstance,
@@ -143,6 +144,7 @@ pub struct OrcaViewApp {
     pub selection: Selection,
     pub qmmm: QmmmPartition,
     pub orca_job: OrcaJobSpec,
+    pub qmmm_job: OrcaQmmmJobSpec,
     pub undo: UndoStack,
     pub camera: TrackballCamera,
     pub display: DisplaySettings,
@@ -155,6 +157,7 @@ pub struct OrcaViewApp {
     context_menu: Option<ContextMenuState>,
     pub geom_edit: Option<GeomEditSession>,
     pub show_qmmm_panel: bool,
+    pub show_qmmm_job_generator: bool,
     pub show_job_setup: bool,
     pub job_setup_tab: JobSetupTab,
     pub job_export_dir: String,
@@ -192,6 +195,7 @@ impl OrcaViewApp {
         let mut status_hint =
             "拖入 XYZ / MOL2 / PDB / ORCA .out 文件开始，或从 File 菜单打开样例".to_string();
         let mut orca_job = OrcaJobSpec::default();
+        let mut qmmm_job = OrcaQmmmJobSpec::default();
         let mut orca_results: Option<ResultsViewState> = None;
         let mut show_results_panel = false;
         let mut surface_state: Option<SurfaceViewState> = None;
@@ -211,6 +215,7 @@ impl OrcaViewApp {
             {
                 if !stem.is_empty() {
                     orca_job.job_name = stem.to_string();
+                    qmmm_job.job_name = format!("{stem}_qmmm");
                     render_export.output_path = format!("./exports/{stem}.png");
                 }
             }
@@ -310,6 +315,7 @@ impl OrcaViewApp {
             selection: Selection::default(),
             qmmm: QmmmPartition::new(),
             orca_job,
+            qmmm_job,
             undo: UndoStack::default(),
             camera,
             display,
@@ -319,6 +325,7 @@ impl OrcaViewApp {
             context_menu: None,
             geom_edit: None,
             show_qmmm_panel: false,
+            show_qmmm_job_generator: false,
             show_job_setup: false,
             job_setup_tab: JobSetupTab::Method,
             job_export_dir: "./orca_jobs".into(),
@@ -402,6 +409,8 @@ impl OrcaViewApp {
         } else if self.show_results_panel {
             self.stop_vibration_animation();
             self.show_results_panel = false;
+        } else if self.show_qmmm_job_generator {
+            self.show_qmmm_job_generator = false;
         } else if self.show_qmmm_panel {
             self.show_qmmm_panel = false;
         } else if self.show_job_setup {
@@ -591,8 +600,12 @@ impl OrcaViewApp {
                         self.show_job_setup = true;
                         ui.close_menu();
                     }
-                    if ui.button("QM/MM...").clicked() {
+                    if ui.button("QM/MM 分区...").clicked() {
                         self.show_qmmm_panel = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("QM/MM 任务生成器...").clicked() {
+                        self.show_qmmm_job_generator = true;
                         ui.close_menu();
                     }
                 });
@@ -1481,7 +1494,12 @@ impl OrcaViewApp {
                     }
                 }
 
-                ui.toggle_value(&mut self.show_qmmm_input_preview, "检查并预览 %qmmm 输入");
+                ui.horizontal(|ui| {
+                    ui.toggle_value(&mut self.show_qmmm_input_preview, "检查并预览 %qmmm 输入");
+                    if ui.button("打开 QM/MM 任务生成器 →").clicked() {
+                        self.show_qmmm_job_generator = true;
+                    }
+                });
                 if self.show_qmmm_input_preview {
                     let block = self.qmmm.render_orca_block(&self.structure);
                     ui.add(
@@ -1781,6 +1799,7 @@ impl eframe::App for OrcaViewApp {
         self.draw_sequence_bar(ctx);
         self.draw_viewport(ctx);
         self.draw_qmmm_panel(ctx);
+        self.draw_qmmm_job_generator_panel(ctx);
         self.draw_builder_panel(ctx);
         self.draw_geometry_panel(ctx);
         self.draw_job_setup_panel(ctx);

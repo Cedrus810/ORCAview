@@ -5,6 +5,7 @@ mod geometry_ui;
 mod input;
 mod job_setup;
 mod protein_ui;
+mod qmmm_job_ui;
 mod render_export;
 mod results;
 mod surface_ui;

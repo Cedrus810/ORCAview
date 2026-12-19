@@ -9,6 +9,7 @@ pub mod model;
 pub mod orca_job;
 pub mod project;
 pub mod qmmm;
+pub mod qmmm_job;
 pub mod query;
 pub mod selection;
 pub mod undo;
@@ -41,6 +42,10 @@ pub use project::{
 };
 pub use qmmm::{
     BoundaryBond, OrcaffCheckResult, QmmmCheckIssue, QmmmDiff, QmmmPartition, QmmmRegionCounts,
+};
+pub use qmmm_job::{
+    format_orca_index_ranges, OrcaQmmmJobSpec, QmClusterCutout, QmmmAtomMapEntry,
+    QmmmChargeScheme, QmmmEmbedding, QmmmIndexStyle, QmmmScheme, QmmmTaskKind,
 };
 pub use query::{parse_selection_query, SelectionQuery};
 pub use selection::{Measurement, Selection};
