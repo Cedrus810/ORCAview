@@ -106,6 +106,25 @@ impl egui_wgpu::CallbackTrait for ViewportRenderCallback {
 }
 
 #[derive(Debug, Clone)]
+pub struct GpuDiagnosticsInfo {
+    pub adapter_name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub driver: String,
+}
+
+impl Default for GpuDiagnosticsInfo {
+    fn default() -> Self {
+        Self {
+            adapter_name: "Unknown".into(),
+            backend: "Unknown".into(),
+            device_type: "Unknown".into(),
+            driver: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ContextMenuState {
     screen_pos: egui::Pos2,
     /// Temporary target if user right-clicked an unselected atom (never modifies `selection`).
@@ -151,6 +170,11 @@ pub struct OrcaViewApp {
     pub pocket_preview_atoms: HashSet<AtomId>,
     pub query_input: String,
     pub show_qmmm_input_preview: bool,
+    pub orcaff_input_buf: String,
+    pub orcaff_check_status: Option<String>,
+    pub show_diagnostics: bool,
+    pub gpu_info: GpuDiagnosticsInfo,
+    pub last_frame_ms: f32,
     pub status_hint: String,
 }
 
@@ -309,6 +333,11 @@ impl OrcaViewApp {
             pocket_preview_atoms: HashSet::new(),
             query_input: "byres around 4.5 ligand and not solvent".into(),
             show_qmmm_input_preview: false,
+            orcaff_input_buf: String::new(),
+            orcaff_check_status: None,
+            show_diagnostics: false,
+            gpu_info: GpuDiagnosticsInfo::default(),
+            last_frame_ms: 0.0,
             status_hint,
         }
     }
@@ -351,6 +380,8 @@ impl OrcaViewApp {
             self.context_menu = None;
         } else if self.geom_edit.is_some() {
             self.cancel_geom_edit();
+        } else if self.show_diagnostics {
+            self.show_diagnostics = false;
         } else if self.show_render_export {
             self.show_render_export = false;
         } else if self.show_surface_panel {
@@ -559,7 +590,10 @@ impl OrcaViewApp {
                     let _ = ui.button("Clean Geometry");
                 });
                 ui.menu_button("Help", |ui| {
-                    let _ = ui.button("Diagnostics");
+                    if ui.button("Diagnostics...").clicked() {
+                        self.show_diagnostics = true;
+                        ui.close_menu();
+                    }
                 });
             });
         });
@@ -1189,8 +1223,9 @@ impl OrcaViewApp {
                 }
 
                 ui.separator();
+                ui.label(egui::RichText::new("区域归属与活动状态（两组独立控制）").strong());
                 ui.horizontal(|ui| {
-                    if ui.button("已选加入 QM").clicked() {
+                    if ui.button("已选 → QM").clicked() {
                         let before = self.qmmm.clone();
                         for &id in self.selection.ordered() {
                             self.qmmm.add_qm(id);
@@ -1203,7 +1238,7 @@ impl OrcaViewApp {
                         });
                         self.instances_dirty = true;
                     }
-                    if ui.button("已选移回 MM").clicked() {
+                    if ui.button("已选 → MM").clicked() {
                         let before = self.qmmm.clone();
                         for &id in self.selection.ordered() {
                             self.qmmm.remove_qm(id);
@@ -1217,6 +1252,40 @@ impl OrcaViewApp {
                         self.instances_dirty = true;
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui.button("已选 → 允许优化 (Active)").clicked() {
+                        let before = self.qmmm.clone();
+                        for &id in self.selection.ordered() {
+                            self.qmmm.set_active(id, true);
+                        }
+                        let after = self.qmmm.clone();
+                        self.undo.push(EditDelta::UpdateQmmm {
+                            label: "已选设为活动".into(),
+                            before,
+                            after,
+                        });
+                        self.instances_dirty = true;
+                    }
+                    if ui.button("已选 → 固定 (Fixed)").clicked() {
+                        let before = self.qmmm.clone();
+                        for &id in self.selection.ordered() {
+                            self.qmmm.set_active(id, false);
+                        }
+                        let after = self.qmmm.clone();
+                        self.undo.push(EditDelta::UpdateQmmm {
+                            label: "已选设为固定".into(),
+                            before,
+                            after,
+                        });
+                        self.instances_dirty = true;
+                    }
+                });
+
+                let rc = self.qmmm.region_counts(&self.structure);
+                ui.small(format!(
+                    "四态统计: 活动QM {} | 固定QM {} | 活动MM {} | 固定MM {}",
+                    rc.qm_active, rc.qm_fixed, rc.mm_active, rc.mm_fixed
+                ));
 
                 ui.horizontal(|ui| {
                     ui.label("QM Charge");
@@ -1225,13 +1294,140 @@ impl OrcaViewApp {
                     ui.add(egui::DragValue::new(&mut self.qmmm.qm_multiplicity).range(1..=11));
                 });
 
+                // ORCAFF file path & topology verification
+                ui.horizontal(|ui| {
+                    ui.label("ORCAFF");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.orcaff_input_buf)
+                                .desired_width(170.0)
+                                .hint_text("system.ORCAFF.prms"),
+                        )
+                        .changed()
+                    {
+                        let t = self.orcaff_input_buf.trim();
+                        self.qmmm.orcaff_path = if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        };
+                    }
+                    if ui.small_button("核对拓扑").clicked() {
+                        let p_str = self.orcaff_input_buf.trim();
+                        if p_str.is_empty() {
+                            self.orcaff_check_status = Some("请先输入 .ORCAFF.prms 文件路径".into());
+                        } else {
+                            match QmmmPartition::check_orcaff_file(
+                                std::path::Path::new(p_str),
+                                &self.structure,
+                            ) {
+                                Ok(res) if res.is_ok() => {
+                                    self.orcaff_check_status = Some(format!(
+                                        "✓ ORCAFF 拓扑核对通过 ({} 原子顺序一致)",
+                                        res.ff_atom_count
+                                    ));
+                                }
+                                Ok(res) => {
+                                    self.orcaff_check_status = Some(format!(
+                                        "✖ 拓扑不匹配: {}",
+                                        res.first_mismatch.unwrap_or_default()
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.orcaff_check_status = Some(format!("读取失败: {err}"));
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some(msg) = &self.orcaff_check_status {
+                    let color = if msg.starts_with('✓') {
+                        egui::Color32::from_rgb(100, 220, 130)
+                    } else {
+                        egui::Color32::from_rgb(255, 110, 110)
+                    };
+                    ui.colored_label(color, msg);
+                }
+
+                // Boundary bonds inspector & shifter
+                let boundaries = self.qmmm.boundary_bonds(&self.structure);
+                ui.separator();
+                ui.label(egui::RichText::new(format!("跨区共价键 ({})", boundaries.len())).strong());
+                if boundaries.is_empty() {
+                    ui.small("当前无跨区共价键。");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("qmmm_boundary_scroll")
+                        .max_height(110.0)
+                        .show(ui, |ui| {
+                            for bond in &boundaries {
+                                let q_idx = self.structure.orca_index(bond.qm_atom).unwrap_or(0);
+                                let m_idx = self.structure.orca_index(bond.mm_atom).unwrap_or(0);
+                                let q_name = self
+                                    .structure
+                                    .atom(bond.qm_atom)
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_default();
+                                let m_name = self
+                                    .structure
+                                    .atom(bond.mm_atom)
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_default();
+                                let suspicious = matches!(
+                                    bond.order,
+                                    BondOrder::Double | BondOrder::Triple | BondOrder::Aromatic
+                                );
+                                ui.horizontal(|ui| {
+                                    let text = format!(
+                                        "QM {q_name}#{q_idx} — MM {m_name}#{m_idx} ({:?})",
+                                        bond.order
+                                    );
+                                    if suspicious {
+                                        ui.colored_label(egui::Color32::YELLOW, text);
+                                    } else {
+                                        ui.monospace(text);
+                                    }
+                                    if ui.small_button("定位").clicked() {
+                                        self.selection.clear();
+                                        self.selection.toggle(bond.qm_atom);
+                                        self.selection.toggle(bond.mm_atom);
+                                        if let (Some(qa), Some(ma)) = (
+                                            self.structure.atom(bond.qm_atom),
+                                            self.structure.atom(bond.mm_atom),
+                                        ) {
+                                            self.camera.target = (qa.position + ma.position) * 0.5;
+                                        }
+                                        self.instances_dirty = true;
+                                    }
+                                    if ui.small_button("+MM入QM").clicked() {
+                                        let before = self.qmmm.clone();
+                                        self.qmmm.shift_boundary_into_qm(bond);
+                                        let after = self.qmmm.clone();
+                                        self.undo.push(EditDelta::UpdateQmmm {
+                                            label: "边界外移 (MM→QM)".into(),
+                                            before,
+                                            after,
+                                        });
+                                        self.instances_dirty = true;
+                                    }
+                                    if ui.small_button("整残基入QM").clicked() {
+                                        let before = self.qmmm.clone();
+                                        self.qmmm
+                                            .add_whole_residue_to_qm(&self.structure, bond.mm_atom);
+                                        let after = self.qmmm.clone();
+                                        self.undo.push(EditDelta::UpdateQmmm {
+                                            label: "整残基纳入 QM".into(),
+                                            before,
+                                            after,
+                                        });
+                                        self.instances_dirty = true;
+                                    }
+                                });
+                            }
+                        });
+                }
+
                 let issues = self.qmmm.validate(&self.structure);
-                ui.label(format!(
-                    "QM: {}  活动: {}  跨区键: {}",
-                    self.qmmm.qm_atoms.len(),
-                    self.qmmm.active_atoms.len(),
-                    self.qmmm.boundary_bonds(&self.structure).len()
-                ));
                 if !issues.is_empty() {
                     for issue in &issues {
                         ui.colored_label(egui::Color32::YELLOW, format!("⚠ {issue:?}"));
@@ -1254,6 +1450,50 @@ impl OrcaViewApp {
         if need_recompute_preview {
             self.recompute_pocket_preview();
         }
+    }
+
+    fn draw_diagnostics_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_diagnostics {
+            return;
+        }
+        let mut open = self.show_diagnostics;
+        egui::Window::new("Diagnostics (系统与性能诊断)")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("图形硬件与后端").strong());
+                ui.monospace(format!("GPU: {}", self.gpu_info.adapter_name));
+                ui.monospace(format!("Backend: {}", self.gpu_info.backend));
+                ui.monospace(format!("Device Type: {}", self.gpu_info.device_type));
+                if !self.gpu_info.driver.is_empty() {
+                    ui.monospace(format!("Driver: {}", self.gpu_info.driver));
+                }
+                ui.monospace(format!("DPI Scale: {:.2}x", ctx.pixels_per_point()));
+                let fps = if self.last_frame_ms > 0.01 {
+                    1000.0 / self.last_frame_ms
+                } else {
+                    0.0
+                };
+                ui.monospace(format!(
+                    "Frame Time: {:.2} ms  (~{:.0} FPS)",
+                    self.last_frame_ms, fps
+                ));
+                ui.separator();
+                ui.label(egui::RichText::new("当前场景规模").strong());
+                ui.monospace(format!(
+                    "Atoms: {}   Bonds: {}   Version: {}",
+                    self.structure.atom_count(),
+                    self.structure.bonds.len(),
+                    self.structure.version.0
+                ));
+                let rc = self.qmmm.region_counts(&self.structure);
+                ui.monospace(format!(
+                    "QM/MM: QM_Act={} QM_Fix={} MM_Act={} MM_Fix={}",
+                    rc.qm_active, rc.qm_fixed, rc.mm_active, rc.mm_fixed
+                ));
+            });
+        self.show_diagnostics = open;
     }
 
     pub(crate) fn project_to_screen(&self, world: Vec3, rect: egui::Rect) -> Option<egui::Pos2> {
@@ -1460,6 +1700,7 @@ impl OrcaViewApp {
 
 impl eframe::App for OrcaViewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.last_frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
         self.handle_shortcuts(ctx);
         self.tick_vibration_animation(ctx);
 
@@ -1497,6 +1738,7 @@ impl eframe::App for OrcaViewApp {
         self.draw_render_export_panel(ctx);
         self.draw_geom_edit_panel(ctx);
         self.draw_file_dialogs(ctx);
+        self.draw_diagnostics_panel(ctx);
         self.draw_context_menu(ctx);
     }
 }

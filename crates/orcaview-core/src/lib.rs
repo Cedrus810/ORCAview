@@ -36,7 +36,9 @@ pub use orca_job::{
 pub use project::{
     format_export_loss_warning, CameraSnapshot, ProjectFile, PROJECT_SCHEMA_VERSION,
 };
-pub use qmmm::{BoundaryBond, QmmmCheckIssue, QmmmPartition};
+pub use qmmm::{
+    BoundaryBond, OrcaffCheckResult, QmmmCheckIssue, QmmmDiff, QmmmPartition, QmmmRegionCounts,
+};
 pub use query::{parse_selection_query, SelectionQuery};
 pub use selection::{Measurement, Selection};
 pub use undo::{EditDelta, UndoStack};

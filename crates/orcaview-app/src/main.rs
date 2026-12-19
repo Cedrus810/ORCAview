@@ -8,7 +8,7 @@ mod render_export;
 mod results;
 mod surface_ui;
 
-use app::OrcaViewApp;
+use app::{GpuDiagnosticsInfo, OrcaViewApp};
 use orcaview_render::SceneGpuResources;
 
 fn install_cjk_fallback_font(ctx: &eframe::egui::Context) {
@@ -59,8 +59,15 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_cjk_fallback_font(&cc.egui_ctx);
+            let mut gpu_info = GpuDiagnosticsInfo::default();
             if let Some(render_state) = &cc.wgpu_render_state {
                 let info = render_state.adapter.get_info();
+                gpu_info = GpuDiagnosticsInfo {
+                    adapter_name: info.name.clone(),
+                    backend: format!("{:?}", info.backend),
+                    device_type: format!("{:?}", info.device_type),
+                    driver: info.driver.clone(),
+                };
                 log::info!(
                     "ORCAview GPU: {} ({:?}, backend: {:?})",
                     info.name,
@@ -74,7 +81,9 @@ fn main() -> eframe::Result<()> {
                     .callback_resources
                     .insert(gpu);
             }
-            Ok(Box::new(OrcaViewApp::new(initial_path)))
+            let mut app = OrcaViewApp::new(initial_path);
+            app.gpu_info = gpu_info;
+            Ok(Box::new(app))
         }),
     )
 }

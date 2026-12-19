@@ -70,14 +70,17 @@ impl OrcaViewApp {
 
     pub fn execute_file_action(&mut self, action: PendingFileAction) {
         let recent = self.file_io.recent_files.clone();
+        let gpu_info = self.gpu_info.clone();
         match action {
             PendingFileAction::NewBlank => {
                 *self = Self::new(None);
+                self.gpu_info = gpu_info;
                 self.file_io.recent_files = recent;
                 self.show_builder_panel = true;
             }
             PendingFileAction::OpenPath(path) => {
                 self.open_path_in_place(&path, recent);
+                self.gpu_info = gpu_info;
             }
         }
     }
