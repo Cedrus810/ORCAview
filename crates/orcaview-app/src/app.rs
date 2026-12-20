@@ -5,18 +5,19 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{Vec2, Vec3};
 use orcaview_core::{
-    camera::pick_atom, hill_formula, io, parse_selection_query, AtomId, BondOrder,
+    camera::pick_atom_with, hill_formula, io, parse_selection_query, AtomId, BondOrder,
     CompoundWorkflow, EditDelta, Element, FragmentPreset, GeomEditKind, GeomEditSession,
     Measurement, OrcaJobSpec, OrcaQmmmJobSpec, QmmmPartition, Selection, SelectionQuery, Structure,
     TrackballCamera, UndoStack,
 };
 use orcaview_render::{
     build_cartoon_mesh, build_styled_scene, default_display_for, AtomInstance, BondInstance,
-    CameraUniform, DisplaySettings, IsoVertex, QmmmViewScope, RenderPreset, RibbonVertex,
-    SceneGpuResources,
+    CameraUniform, ColorMode, DisplaySettings, IsoVertex, QmmmViewScope, RenderPreset,
+    RibbonVertex, SceneGpuResources,
 };
 
-use crate::file_io::{FileIoState, PendingFileAction};
+use crate::file_io::{resolve_input_path, FileIoState, PendingFileAction};
+use crate::file_picker::PendingPicker;
 use crate::geometry_ui::GeometryInspectorState;
 use crate::input::{GestureAction, PointerGesture, ViewportButton};
 use crate::job_setup::JobSetupTab;
@@ -169,6 +170,8 @@ pub struct OrcaViewApp {
     pub geometry_inspector: GeometryInspectorState,
     pub show_geometry_panel: bool,
     pub file_io: FileIoState,
+    /// Native Open/Save As picker that is open on its background thread.
+    pub pending_picker: Option<PendingPicker>,
     pub protein_view: ProteinViewState,
     pub surface_state: Option<SurfaceViewState>,
     pub show_surface_panel: bool,
@@ -193,6 +196,7 @@ pub struct OrcaViewApp {
 
 impl OrcaViewApp {
     pub fn new(initial_path: Option<String>) -> Self {
+        let initial_path = initial_path.map(|path| resolve_input_path(&path));
         let mut structure = Structure::new("Untitled");
         let mut status_hint =
             "拖入 XYZ / MOL2 / PDB / ORCA .out 文件开始，或从 File 菜单打开样例".to_string();
@@ -339,6 +343,7 @@ impl OrcaViewApp {
             geometry_inspector: GeometryInspectorState::default(),
             show_geometry_panel: false,
             file_io,
+            pending_picker: None,
             protein_view: ProteinViewState::default(),
             surface_state,
             show_surface_panel,
@@ -449,14 +454,14 @@ impl OrcaViewApp {
         let cmd_s = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         if cmd_s {
             if ctx.input(|i| i.modifiers.shift) {
-                self.file_io.show_save_as_dialog = true;
+                self.start_save_as_picker();
             } else {
                 self.save_current_or_prompt();
             }
         }
         let cmd_o = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
         if cmd_o {
-            self.file_io.show_open_dialog = true;
+            self.start_open_picker();
         }
         let cmd_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let shift = ctx.input(|i| i.modifiers.shift);
@@ -481,7 +486,7 @@ impl OrcaViewApp {
                         ui.close_menu();
                     }
                     if ui.button("打开文件 / 项目... (Ctrl+O)").clicked() {
-                        self.file_io.show_open_dialog = true;
+                        self.start_open_picker();
                         ui.close_menu();
                     }
                     if ui.button("保存 (Ctrl+S)").clicked() {
@@ -489,7 +494,7 @@ impl OrcaViewApp {
                         ui.close_menu();
                     }
                     if ui.button("另存为... (Ctrl+Shift+S)").clicked() {
-                        self.file_io.show_save_as_dialog = true;
+                        self.start_save_as_picker();
                         ui.close_menu();
                     }
                     let recents = self.file_io.recent_files.clone();
@@ -596,6 +601,8 @@ impl OrcaViewApp {
                         ui.close_menu();
                     }
                     ui.separator();
+                    self.draw_display_controls(ui);
+                    ui.separator();
                     if ui.button("渲染器与图片导出...").clicked() {
                         self.show_render_export = true;
                         ui.close_menu();
@@ -658,7 +665,8 @@ impl OrcaViewApp {
 
     fn draw_toolbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            // Wrapped, so a narrow window grows a second row instead of clipping buttons.
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("居中").clicked() {
                     self.camera.frame_structure(&self.structure);
                 }
@@ -758,6 +766,8 @@ impl OrcaViewApp {
                         }
                     }
                 }
+                ui.separator();
+                ui.menu_button("显示 ▼", |ui| self.draw_display_controls(ui));
                 match self.selection.ordered() {
                     &[a, b] => {
                         ui.separator();
@@ -1160,6 +1170,7 @@ impl OrcaViewApp {
             SelectionQuery::Around {
                 radius: self.pocket_radius_angstrom,
                 center: Box::new(SelectionQuery::Ligand),
+                include_center: true,
             }
         };
         let expanded = if self.pocket_by_residue {
@@ -1197,7 +1208,7 @@ impl OrcaViewApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.query_input)
                             .desired_width(220.0)
-                            .hint_text("e.g. chain A and resi 57"),
+                            .hint_text("e.g. byres (resn LIG around 5)"),
                     );
                     let run_clicked = ui.button("选中").clicked()
                         || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
@@ -1359,10 +1370,83 @@ impl OrcaViewApp {
 
                 ui.horizontal(|ui| {
                     ui.label("QM Charge");
-                    ui.add(egui::DragValue::new(&mut self.qmmm.qm_charge).range(-10..=10));
+                    ui.add(egui::DragValue::new(&mut self.qmmm.qm_charge).range(-20..=20));
                     ui.label("Mult");
                     ui.add(egui::DragValue::new(&mut self.qmmm.qm_multiplicity).range(1..=11));
                 });
+
+                // Automatic residue-by-residue QM formal charge accounting & interactive overrides
+                if !self.qmmm.qm_atoms.is_empty() {
+                    let breakdown = self.qmmm.estimate_qm_charge(&self.structure);
+                    let mismatch = self.qmmm.qm_charge != breakdown.total_charge;
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!("电荷核算: {}", breakdown.summary_line()));
+                        if mismatch && ui.small_button(format!("采用 {:+}", breakdown.total_charge)).clicked() {
+                            self.qmmm.qm_charge = breakdown.total_charge;
+                        }
+                    });
+                    if mismatch {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 110, 90),
+                            format!(
+                                "⚠ 手填 QM Charge ({:+}) 与残基核算 ({:+}) 不一致！偶差 ±2 无法被奇偶校验发现",
+                                self.qmmm.qm_charge, breakdown.total_charge
+                            ),
+                        );
+                    }
+
+                    egui::CollapsingHeader::new(format!(
+                        "电荷明细 ({} 组，可逐项调整)",
+                        breakdown.items.len()
+                    ))
+                    .default_open(mismatch || breakdown.items.iter().any(|i| i.needs_confirmation))
+                    .show(ui, |ui| {
+                        for item in &breakdown.items {
+                            ui.horizontal(|ui| {
+                                let label_color = if item.needs_confirmation {
+                                    egui::Color32::from_rgb(250, 200, 90)
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                ui.colored_label(label_color, item.key.display_label());
+
+                                // Quick protonation presets for Histidine (HID/HIE = 0, HIP = +1)
+                                if item.kind == orcaview_core::ChargeItemKind::Histidine {
+                                    if ui
+                                        .selectable_label(item.charge == 0 && !item.needs_confirmation, "HID/HIE 0")
+                                        .clicked()
+                                    {
+                                        self.qmmm.set_group_charge_override(item.key.clone(), 0);
+                                        self.qmmm.sync_charge_from_estimate(&self.structure);
+                                    }
+                                    if ui
+                                        .selectable_label(item.charge == 1, "HIP +1")
+                                        .clicked()
+                                    {
+                                        self.qmmm.set_group_charge_override(item.key.clone(), 1);
+                                        self.qmmm.sync_charge_from_estimate(&self.structure);
+                                    }
+                                } else {
+                                    let mut q = item.charge;
+                                    if ui
+                                        .add(egui::DragValue::new(&mut q).range(-10..=10))
+                                        .changed()
+                                    {
+                                        self.qmmm.set_group_charge_override(item.key.clone(), q);
+                                        self.qmmm.sync_charge_from_estimate(&self.structure);
+                                    }
+                                }
+
+                                if item.is_overridden && ui.small_button("重置").clicked() {
+                                    self.qmmm.clear_group_charge_override(&item.key);
+                                    self.qmmm.sync_charge_from_estimate(&self.structure);
+                                }
+                                ui.small(&item.note);
+                            });
+                        }
+                    });
+                }
 
                 // ORCAFF file path & topology verification
                 ui.horizontal(|ui| {
@@ -1583,6 +1667,102 @@ impl OrcaViewApp {
         Some(egui::pos2(sx, sy))
     }
 
+    /// Position of the hovered atom in `structure.atoms()`, for `CameraUniform::hover_index`.
+    fn hovered_atom_index(&self) -> i32 {
+        self.hovered_atom
+            .and_then(|id| self.structure.atoms().iter().position(|atom| atom.id == id))
+            .map_or(-1, |index| index as i32)
+    }
+
+    /// Nearest atom under `pos` that is actually drawn; hidden atoms cannot be picked.
+    fn pick_visible_atom(&self, pos: Vec2, size: Vec2) -> Option<(AtomId, Vec3)> {
+        let ray = self.camera.ray_from_screen(pos, size);
+        pick_atom_with(&self.structure, ray, 0.65, |atom| self.display.is_shown(atom))
+    }
+
+    /// Hide the selected atoms; with `only`, hide everything else instead. Display state only:
+    /// hidden atoms stay in the selection, the QM/MM sets and every calculation.
+    pub fn hide_selected(&mut self, only: bool) {
+        if only {
+            self.display.hidden = self
+                .structure
+                .atoms()
+                .iter()
+                .map(|atom| atom.id)
+                .filter(|id| !self.selection.contains(*id))
+                .collect();
+        } else {
+            self.display
+                .hidden
+                .extend(self.selection.ordered().iter().copied());
+        }
+        self.instances_dirty = true;
+        self.status_hint = format!(
+            "已隐藏 {} 个原子（仅影响显示，不改变选择与计算集合）",
+            self.display.hidden.len()
+        );
+    }
+
+    /// Colour mode, element toggles and hide/show actions; shared by the toolbar and View menu.
+    fn draw_display_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label("着色方式");
+        for mode in [
+            ColorMode::Element,
+            ColorMode::Chain,
+            ColorMode::Residue,
+            ColorMode::SecondaryStructure,
+        ] {
+            if ui
+                .selectable_label(self.display.color_mode == mode, mode.label())
+                .clicked()
+            {
+                self.display.color_mode = mode;
+                self.instances_dirty = true;
+            }
+        }
+        ui.separator();
+        if ui
+            .toggle_value(&mut self.display.show_solvent, "显示水")
+            .changed()
+        {
+            self.instances_dirty = true;
+        }
+        if ui
+            .toggle_value(&mut self.display.show_hydrogen, "显示氢")
+            .changed()
+        {
+            self.instances_dirty = true;
+        }
+        if ui
+            .toggle_value(&mut self.display.show_ions, "显示离子")
+            .changed()
+        {
+            self.instances_dirty = true;
+        }
+        ui.separator();
+        let has_selection = !self.selection.is_empty();
+        if ui
+            .add_enabled(has_selection, egui::Button::new("隐藏所选"))
+            .clicked()
+        {
+            self.hide_selected(false);
+        }
+        if ui
+            .add_enabled(has_selection, egui::Button::new("仅显示所选"))
+            .clicked()
+        {
+            self.hide_selected(true);
+        }
+        if ui
+            .add_enabled(!self.display.hidden.is_empty(), egui::Button::new("显示全部"))
+            .clicked()
+        {
+            self.display.hidden.clear();
+            self.instances_dirty = true;
+            self.status_hint = "已恢复显示全部原子".into();
+        }
+    }
+
     fn draw_viewport(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(egui::Color32::from_rgb(20, 23, 28)))
@@ -1597,21 +1777,19 @@ impl OrcaViewApp {
 
                 if response.hovered() && !self.gesture.is_capturing() && self.context_menu.is_none()
                 {
-                    let new_hover = pointer_pos.and_then(|pos| {
-                        let ray = self.camera.ray_from_screen(pos, size);
-                        pick_atom(&self.structure, ray, 0.65).map(|(id, _)| id)
-                    });
+                    let new_hover = pointer_pos
+                        .and_then(|pos| self.pick_visible_atom(pos, size))
+                        .map(|(id, _)| id);
+                    // The highlight comes from the hover uniform below, so nothing is rebuilt.
                     if new_hover != self.hovered_atom {
                         self.hovered_atom = new_hover;
-                        self.instances_dirty = true;
                     }
                 }
 
                 // Double-click atom => set rotation center; double-click background => center & fit.
                 if response.double_clicked() {
                     if let Some(pos) = pointer_pos {
-                        let ray = self.camera.ray_from_screen(pos, size);
-                        if let Some((atom_id, _)) = pick_atom(&self.structure, ray, 0.65) {
+                        if let Some((atom_id, _)) = self.pick_visible_atom(pos, size) {
                             if let Some(atom) = self.structure.atom(atom_id) {
                                 self.camera.target = atom.position;
                             }
@@ -1655,8 +1833,7 @@ impl OrcaViewApp {
                                 self.camera.zoom_toward(factor, None);
                             }
                             GestureAction::LeftClick(click_pos) => {
-                                let ray = self.camera.ray_from_screen(click_pos, size);
-                                if let Some((atom_id, _)) = pick_atom(&self.structure, ray, 0.65) {
+                                if let Some((atom_id, _)) = self.pick_visible_atom(click_pos, size) {
                                     if shift {
                                         self.selection.toggle(atom_id);
                                     } else {
@@ -1672,8 +1849,8 @@ impl OrcaViewApp {
                                 // Right-click respects existing selection:
                                 // - if clicking an unselected atom, use it as temporary menu target.
                                 // - if clicking a selected atom or empty space, act on current selection.
-                                let ray = self.camera.ray_from_screen(click_pos, size);
-                                let temp_atom = pick_atom(&self.structure, ray, 0.65)
+                                let temp_atom = self
+                                    .pick_visible_atom(click_pos, size)
                                     .map(|(id, _)| id)
                                     .filter(|id| !self.selection.contains(*id));
                                 let screen_pos = pointer_screen
@@ -1689,10 +1866,9 @@ impl OrcaViewApp {
 
                     let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll_y.abs() > 0.0 && response.hovered() {
-                        let anchor = pointer_pos.and_then(|pos| {
-                            let ray = self.camera.ray_from_screen(pos, size);
-                            pick_atom(&self.structure, ray, 0.65).map(|(_, hit)| hit)
-                        });
+                        let anchor = pointer_pos
+                            .and_then(|pos| self.pick_visible_atom(pos, size))
+                            .map(|(_, hit)| hit);
                         let factor = (1.0 - scroll_y * 0.002).clamp(0.5, 1.5);
                         self.camera.zoom_toward(factor, anchor);
                     }
@@ -1716,7 +1892,6 @@ impl OrcaViewApp {
                         &self.structure,
                         &self.selection,
                         &self.qmmm,
-                        self.hovered_atom,
                         preview_set.as_ref(),
                         &self.display,
                     );
@@ -1730,12 +1905,15 @@ impl OrcaViewApp {
                     (None, None, None, None)
                 };
 
+                let mut camera_uniform = CameraUniform::from_camera(&self.camera, aspect);
+                camera_uniform.hover_index = self.hovered_atom_index();
+
                 let callback = egui_wgpu::Callback::new_paint_callback(
                     rect,
                     ViewportRenderCallback {
                         width: phys_w,
                         height: phys_h,
-                        camera: CameraUniform::from_camera(&self.camera, aspect),
+                        camera: camera_uniform,
                         clear_color: self.render_export.viewport_bg.clear_color(),
                         atoms,
                         bonds,

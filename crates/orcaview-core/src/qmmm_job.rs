@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::io::pdb::write_pdb;
 use crate::io::xyz::write_xyz;
 use crate::{
-    Atom, AtomId, BondOrder, Element, IssueSeverity, OrcaValidationIssue, QmmmCheckIssue,
+    Atom, AtomId, Element, IssueSeverity, OrcaValidationIssue, QmmmCheckIssue,
     QmmmPartition, Structure,
 };
 
@@ -358,6 +358,26 @@ impl OrcaQmmmJobSpec {
                         ),
                     });
                 }
+                QmmmCheckIssue::ChargeEstimateMismatch {
+                    manual_charge,
+                    estimated_charge,
+                } => {
+                    issues.push(OrcaValidationIssue {
+                        severity: IssueSeverity::Warning,
+                        message: format!(
+                            "QM 区手填电荷 ({manual_charge:+}) 与残基核算合计 ({estimated_charge:+}) 不一致（偶差 ±2 无法被奇偶校验发现，请重点核对）。"
+                        ),
+                    });
+                }
+                QmmmCheckIssue::UnconfirmedChargeItems { labels } => {
+                    issues.push(OrcaValidationIssue {
+                        severity: IssueSeverity::Warning,
+                        message: format!(
+                            "QM 区含待确认质子化/配体电荷项：{}。",
+                            labels.join("、")
+                        ),
+                    });
+                }
                 QmmmCheckIssue::ElectronParityMismatch {
                     qm_electrons,
                     multiplicity,
@@ -622,7 +642,7 @@ impl OrcaQmmmJobSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Bond, BondSource};
+    use crate::{Bond, BondOrder, BondSource};
 
     #[test]
     fn test_orca_index_range_compression() {

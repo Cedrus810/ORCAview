@@ -2,12 +2,16 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use orcaview_core::{
-    format_export_loss_warning, io, CameraSnapshot, ProjectFile, StructureVersion,
+    format_export_loss_warning, io, AtomId, CameraSnapshot, ProjectFile, StructureVersion,
     PROJECT_SCHEMA_VERSION,
 };
-use orcaview_render::{QmmmViewScope, RenderPreset};
+use orcaview_render::{ColorMode, QmmmViewScope, RenderPreset};
 
 use crate::app::OrcaViewApp;
+use crate::file_picker::{
+    native_picker_available, spawn, windows_to_wsl_path, PickResult, PickerPurpose,
+    PICK_POLL_INTERVAL,
+};
 
 #[derive(Debug, Clone)]
 pub enum PendingFileAction {
@@ -54,6 +58,30 @@ impl FileIoState {
     }
 }
 
+/// Resolve a path handed over from the Windows side of WSL (`C:\dir\file.xyz`, `..\dir\file.xyz`).
+/// Such spellings are translated only when the original does not exist but the translated
+/// form does, so native paths are never touched and unknown paths keep the user's spelling.
+pub(crate) fn resolve_input_path(input: &str) -> String {
+    if Path::new(input).exists() || !input.contains(['\\', ':']) {
+        return input.to_string();
+    }
+    // `C:\dir\file` becomes a drive-mount path; a relative `..\dir\file` only needs slashes.
+    let translated = windows_to_wsl_path(input).unwrap_or_else(|| input.replace('\\', "/"));
+    if Path::new(&translated).exists() {
+        translated
+    } else {
+        input.to_string()
+    }
+}
+
+/// Whether `path` carries one of the extensions `save_to_path` can write.
+fn is_writable_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".xyz", ".pdb", ".mol2", ".inp", ".orcaview.json"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 impl OrcaViewApp {
     pub fn has_unsaved_changes(&self) -> bool {
         self.structure.version != self.file_io.saved_version && self.structure.atom_count() > 0
@@ -88,6 +116,8 @@ impl OrcaViewApp {
     /// Load any supported file (`.orcaview.json`, `.inp`, `.out`, `_trj.xyz`, `.cube`,
     /// `.xyz`, `.pdb`, `.cif`, `.mol2`) into the app while preserving recent-files history.
     pub fn open_path_in_place(&mut self, path: &str, mut recent: Vec<String>) {
+        let resolved = resolve_input_path(path);
+        let path = resolved.as_str();
         let p = Path::new(path);
         if !p.exists() {
             self.status_hint = format!("文件不存在或已移动: {path}");
@@ -184,6 +214,10 @@ impl OrcaViewApp {
         };
         self.display.show_solvent = proj.show_solvent;
         self.display.show_cartoon = proj.show_cartoon;
+        self.display.color_mode = ColorMode::parse(&proj.color_mode).unwrap_or(self.display.color_mode);
+        self.display.show_hydrogen = proj.show_hydrogen;
+        self.display.show_ions = proj.show_ions;
+        self.display.hidden = proj.hidden_atoms.iter().copied().collect();
         self.file_io.current_path = Some(path.to_string());
         self.file_io.saved_version = self.structure.version;
         self.file_io.save_path_input = path.to_string();
@@ -198,35 +232,121 @@ impl OrcaViewApp {
         );
     }
 
-    /// Save to the current path (if writable format), otherwise open Save As dialog.
+    /// Save to the current path (if writable format), otherwise prompt for a new one.
     pub fn save_current_or_prompt(&mut self) {
         if let Some(path) = self.file_io.current_path.clone() {
-            let low = path.to_ascii_lowercase();
-            if low.ends_with(".xyz")
-                || low.ends_with(".pdb")
-                || low.ends_with(".mol2")
-                || low.ends_with(".inp")
-                || low.ends_with(".orcaview.json")
-            {
+            if is_writable_file(&path) {
                 self.save_to_path(&path);
                 return;
             }
         }
-        self.file_io.show_save_as_dialog = true;
+        self.start_save_as_picker();
     }
 
-    pub fn save_to_path(&mut self, path_str: &str) {
+    /// Start the native Open picker, or the in-app path prompt where none is available.
+    pub fn start_open_picker(&mut self) {
+        if !native_picker_available() {
+            self.file_io.show_open_dialog = true;
+            return;
+        }
+        if self.pending_picker.is_some() {
+            return;
+        }
+        self.status_hint = "请在系统文件选择框中选择文件…".into();
+        self.pending_picker = Some(spawn(PickerPurpose::Open {
+            initial_dir: self.picker_initial_dir(),
+        }));
+    }
+
+    /// Start the native Save As picker, or the in-app prompt where none is available.
+    pub fn start_save_as_picker(&mut self) {
+        if !native_picker_available() {
+            self.file_io.show_save_as_dialog = true;
+            return;
+        }
+        if self.pending_picker.is_some() {
+            return;
+        }
+        let current_name = self
+            .file_io
+            .current_path
+            .as_deref()
+            .and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| is_writable_file(name));
+        let file_name = current_name
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}.xyz", self.orca_job.sanitized_job_name()));
+        self.status_hint = "请选择保存位置和文件名…".into();
+        self.pending_picker = Some(spawn(PickerPurpose::Save {
+            file_name,
+            initial_dir: self.picker_initial_dir(),
+        }));
+    }
+
+    /// Folder of the file currently open, as the starting point for a picker.
+    fn picker_initial_dir(&self) -> Option<String> {
+        let dir = Path::new(self.file_io.current_path.as_deref()?).parent()?;
+        (!dir.as_os_str().is_empty()).then(|| dir.to_string_lossy().into_owned())
+    }
+
+    /// Apply the outcome of a closed native picker.
+    fn finish_pick(&mut self, purpose: PickerPurpose, result: PickResult) {
+        match (purpose, result) {
+            (_, Ok(None)) => self.status_hint = "已取消选择".into(),
+            (PickerPurpose::Open { .. }, Ok(Some(path))) => {
+                self.file_io.show_open_dialog = false;
+                self.request_file_action(PendingFileAction::OpenPath(path));
+            }
+            (PickerPurpose::Save { .. }, Ok(Some(path))) => {
+                self.file_io.show_save_as_dialog = false;
+                self.file_io.save_path_input = path.clone();
+                let saved = self.save_to_path(&path);
+                // The native dialog has no room for the loss warning, so repeat it afterwards.
+                if saved {
+                    let ext = Path::new(&path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if let Some(warn) = format_export_loss_warning(&ext) {
+                        self.status_hint = format!("{} {warn}", self.status_hint);
+                    }
+                }
+                self.continue_after_save_as(saved);
+            }
+            (purpose, Err(err)) => {
+                self.status_hint = format!("无法打开系统文件选择框，请手动输入路径：{err}");
+                match purpose {
+                    PickerPurpose::Open { .. } => self.file_io.show_open_dialog = true,
+                    PickerPurpose::Save { .. } => self.file_io.show_save_as_dialog = true,
+                }
+            }
+        }
+    }
+
+    /// "Save first" keeps the interrupted action waiting; carry it out once the save worked.
+    fn continue_after_save_as(&mut self, saved: bool) {
+        if saved {
+            if let Some(pending) = self.file_io.pending_unsaved_action.take() {
+                self.execute_file_action(pending);
+            }
+        }
+    }
+
+    /// Returns whether the file was written.
+    pub fn save_to_path(&mut self, path_str: &str) -> bool {
         let trimmed = path_str.trim();
         if trimmed.is_empty() {
             self.status_hint = "请输入有效的保存路径".into();
-            return;
+            return false;
         }
         let path = PathBuf::from(trimmed);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
                     self.status_hint = format!("创建目录失败: {err}");
-                    return;
+                    return false;
                 }
             }
         }
@@ -245,6 +365,14 @@ impl OrcaViewApp {
                 display_scope: format!("{:?}", self.display.scope),
                 show_solvent: self.display.show_solvent,
                 show_cartoon: self.display.show_cartoon,
+                color_mode: self.display.color_mode.as_str().to_string(),
+                show_hydrogen: self.display.show_hydrogen,
+                show_ions: self.display.show_ions,
+                hidden_atoms: {
+                    let mut ids: Vec<AtomId> = self.display.hidden.iter().copied().collect();
+                    ids.sort();
+                    ids
+                },
             };
             proj.save_to_path(&path)
         } else if lower.ends_with(".pdb") {
@@ -268,23 +396,40 @@ impl OrcaViewApp {
                 self.file_io.saved_version = self.structure.version;
                 self.file_io.record_recent(trimmed);
                 self.status_hint = format!("已保存: {trimmed}");
+                true
             }
             Err(err) => {
                 self.status_hint = format!("保存失败: {err}");
+                false
             }
         }
     }
 
     pub fn draw_file_dialogs(&mut self, ctx: &egui::Context) {
-        // 1. Open File / Project modal window
+        // 0. Native picker: it runs on a background thread, so apply its result once it closes.
+        let mut picked = None;
+        if let Some(picker) = self.pending_picker.as_mut() {
+            match picker.poll() {
+                Some(result) => picked = Some((picker.purpose.clone(), result)),
+                None => ctx.request_repaint_after(PICK_POLL_INTERVAL),
+            }
+        }
+        if let Some((purpose, result)) = picked {
+            log::info!("applying file picker result: {result:?}");
+            self.pending_picker = None;
+            self.finish_pick(purpose, result);
+        }
+
+        // 1. Open File / Project prompt (the only UI on platforms without a native picker)
         if self.file_io.show_open_dialog {
             let mut open = self.file_io.show_open_dialog;
             let mut confirmed_path: Option<String> = None;
+            let mut browse = false;
             egui::Window::new("打开文件 / 项目")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(440.0)
+                .default_width(540.0)
                 .show(ctx, |ui| {
                     ui.label("支持: .orcaview.json, .xyz, .pdb, .cif, .mol2, .inp, .out, _trj.xyz, .cube");
                     ui.horizontal(|ui| {
@@ -301,9 +446,16 @@ impl OrcaViewApp {
                                 confirmed_path = Some(p);
                             }
                         }
+                        if native_picker_available() && ui.button("浏览…").clicked() {
+                            browse = true;
+                        }
                     });
                 });
             self.file_io.show_open_dialog = open;
+            if browse {
+                self.file_io.show_open_dialog = false;
+                self.start_open_picker();
+            }
             if let Some(p) = confirmed_path {
                 self.file_io.show_open_dialog = false;
                 self.request_file_action(PendingFileAction::OpenPath(p));
@@ -314,11 +466,12 @@ impl OrcaViewApp {
         if self.file_io.show_save_as_dialog {
             let mut open = self.file_io.show_save_as_dialog;
             let mut do_save: Option<String> = None;
+            let mut browse = false;
             egui::Window::new("保存 / 另存为")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(460.0)
+                .default_width(540.0)
                 .show(ctx, |ui| {
                     ui.label("快速切换保存格式:");
                     ui.horizontal_wrapped(|ui| {
@@ -347,6 +500,9 @@ impl OrcaViewApp {
                         {
                             do_save = Some(self.file_io.save_path_input.clone());
                         }
+                        if native_picker_available() && ui.button("浏览…").clicked() {
+                            browse = true;
+                        }
                     });
 
                     let ext = Path::new(self.file_io.save_path_input.trim())
@@ -369,9 +525,14 @@ impl OrcaViewApp {
                     }
                 });
             self.file_io.show_save_as_dialog = open;
+            if browse {
+                self.file_io.show_save_as_dialog = false;
+                self.start_save_as_picker();
+            }
             if let Some(p) = do_save {
                 self.file_io.show_save_as_dialog = false;
-                self.save_to_path(&p);
+                let saved = self.save_to_path(&p);
+                self.continue_after_save_as(saved);
             }
         }
 
@@ -389,8 +550,8 @@ impl OrcaViewApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("先另存为...").clicked() {
+                            // The waiting action stays pending; it continues after the save.
                             open_save_first = true;
-                            clear_pending = true;
                         }
                         if ui.button("放弃修改并继续").clicked() {
                             execute_after = true;
@@ -405,10 +566,37 @@ impl OrcaViewApp {
                 self.file_io.pending_unsaved_action = None;
             }
             if open_save_first {
-                self.file_io.show_save_as_dialog = true;
+                self.start_save_as_picker();
             } else if execute_after {
                 self.execute_file_action(pending);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_input_path;
+
+    #[test]
+    fn existing_paths_are_returned_untouched() {
+        let dir = std::env::temp_dir().join(format!("orcaview_path_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mol.xyz");
+        std::fs::write(&file, "1\nX\nX 0 0 0\n").unwrap();
+        let native = file.to_str().unwrap().to_string();
+
+        assert_eq!(resolve_input_path(&native), native);
+        // The Windows-style spelling of the same file resolves onto the native path.
+        let windows_style = native.replace('/', "\\");
+        assert_eq!(resolve_input_path(&windows_style), native);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_paths_keep_the_original_spelling() {
+        let input = r"Z:\no\such\file.xyz";
+        assert_eq!(resolve_input_path(input), input);
     }
 }

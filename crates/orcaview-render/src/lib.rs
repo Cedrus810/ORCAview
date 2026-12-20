@@ -19,5 +19,6 @@ pub use renderer::{
     OffscreenTarget, SceneGpuResources, SurfaceColorMap,
 };
 pub use style::{
-    build_styled_scene, default_display_for, DisplaySettings, QmmmViewScope, RenderPreset,
+    build_styled_scene, default_display_for, ColorMode, DisplaySettings, QmmmViewScope,
+    RenderPreset, SceneColors,
 };

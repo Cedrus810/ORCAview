@@ -1,6 +1,6 @@
 use glam::{Mat4, Quat, Vec2, Vec3};
 
-use crate::{AtomId, Structure};
+use crate::{Atom, AtomId, Structure};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Ray {
@@ -125,10 +125,23 @@ impl TrackballCamera {
 /// CPU-side ray-sphere atom picking (zero GPU readback, microsecond latency for small/medium systems;
 /// replace linear scan with BVH/grid acceleration for 50k-atom proteins).
 pub fn pick_atom(structure: &Structure, ray: Ray, radius_scale: f32) -> Option<(AtomId, Vec3)> {
+    pick_atom_with(structure, ray, radius_scale, |_| true)
+}
+
+/// `pick_atom` that skips atoms for which `visible` is false, so hidden atoms cannot be picked.
+pub fn pick_atom_with(
+    structure: &Structure,
+    ray: Ray,
+    radius_scale: f32,
+    visible: impl Fn(&Atom) -> bool,
+) -> Option<(AtomId, Vec3)> {
     let mut best_t = f32::INFINITY;
     let mut best_hit = None;
 
     for atom in structure.atoms() {
+        if !visible(atom) {
+            continue;
+        }
         let r = (atom.element.covalent_radius() * radius_scale).max(0.25);
         let oc = ray.origin - atom.position;
         let b = oc.dot(ray.direction);

@@ -44,7 +44,8 @@ pub use project::{
     format_export_loss_warning, CameraSnapshot, ProjectFile, PROJECT_SCHEMA_VERSION,
 };
 pub use qmmm::{
-    BoundaryBond, OrcaffCheckResult, QmmmCheckIssue, QmmmDiff, QmmmPartition, QmmmRegionCounts,
+    BoundaryBond, ChargeBreakdown, ChargeBreakdownItem, ChargeGroupKey, ChargeItemKind,
+    OrcaffCheckResult, QmmmCheckIssue, QmmmDiff, QmmmPartition, QmmmRegionCounts,
 };
 pub use qmmm_job::{
     format_orca_index_ranges, OrcaQmmmJobSpec, QmClusterCutout, QmmmAtomMapEntry,

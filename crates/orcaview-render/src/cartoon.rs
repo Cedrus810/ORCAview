@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use orcaview_core::{query::is_protein, SecondaryStructure, Structure};
+use orcaview_core::{query::is_protein, ResidueKey, SecondaryStructure, Structure};
 
-use crate::style::{DisplaySettings, QmmmViewScope, RenderPreset};
+use crate::style::{chain_color, ColorMode, DisplaySettings, QmmmViewScope, RenderPreset, SceneColors};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -22,31 +22,24 @@ impl RibbonVertex {
     };
 }
 
-/// PyMOL-inspired chain colors (vibrant green for Chain A like PyMOL default, calm contrast for other chains).
-fn chain_color(chain_idx: usize) -> [f32; 3] {
-    const PALETTE: &[[f32; 3]] = &[
-        [0.20, 0.78, 0.28], // Chain A: PyMOL emerald green
-        [0.30, 0.72, 0.86], // Chain B: cyan-blue
-        [0.88, 0.52, 0.44], // Chain C: coral
-        [0.88, 0.76, 0.34], // Chain D: gold
-        [0.72, 0.54, 0.88], // Chain E: lavender
-        [0.92, 0.62, 0.32], // Chain F: orange
-    ];
-    PALETTE[chain_idx % PALETTE.len()]
-}
-
 #[derive(Clone)]
 struct ResNode {
     pos: Vec3,
     /// Peptide-plane carbonyl guide vector (`O - CA`, or curvature fallback).
     guide: Option<Vec3>,
     ss: SecondaryStructure,
+    /// Kept for residue numbering, but the chain is cut around it.
+    hidden: bool,
+    res: ResidueKey,
+    color: [f32; 3],
 }
 
 /// Build PyMOL-style protein cartoon geometry:
 /// - **α-Helix**: crisp sharp-edged rectangular spiral ribbon aligned with peptide `O - CA` (parallel to helix axis)
 /// - **β-Sheet**: smoothed flat sharp-edged rectangular ribbon with alternating pleated `O - CA` flipped + flared arrowhead
 /// - **Coil / Loop**: sleek slim round tube (`radius = 0.20 Å`)
+///
+/// Residues whose `CA` is hidden (`DisplaySettings::is_shown`) leave a break in the chain.
 pub fn build_cartoon_mesh(
     structure: &Structure,
     settings: &DisplaySettings,
@@ -57,6 +50,7 @@ pub fn build_cartoon_mesh(
     {
         return (Vec::new(), Vec::new());
     }
+    let colors = SceneColors::build(structure, settings.color_mode);
 
     // Collect carbonyl oxygen `O` positions per `(model, chain_id, res_seq)` for peptide-plane orientation.
     let mut carbonyl_o: HashMap<(u32, String, i32), Vec3> = HashMap::new();
@@ -106,6 +100,9 @@ pub fn build_cartoon_mesh(
                     pos: atom.position,
                     guide,
                     ss,
+                    hidden: !settings.is_shown(atom),
+                    res: res.clone(),
+                    color: [0.0; 3],
                 });
         }
     }
@@ -113,26 +110,36 @@ pub fn build_cartoon_mesh(
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    for (chain_idx, (_key, nodes)) in chains.into_iter().enumerate() {
+    for (chain_idx, (_key, mut nodes)) in chains.into_iter().enumerate() {
         if nodes.len() < 2 {
             continue;
         }
-        let color = chain_color(chain_idx);
+        for node in &mut nodes {
+            node.color = match settings.color_mode {
+                ColorMode::Residue | ColorMode::SecondaryStructure => colors
+                    .residue_color(&node.res)
+                    .unwrap_or_else(|| chain_color(chain_idx)),
+                ColorMode::Element | ColorMode::Chain => chain_color(chain_idx),
+            };
+        }
 
-        // Split on chain breaks (> 4.6 Å between consecutive CA atoms).
-        let mut segment = vec![nodes[0].clone()];
-        for node in &nodes[1..] {
-            if node.pos.distance(segment.last().unwrap().pos) > 4.6 {
-                if segment.len() >= 2 {
-                    build_segment(&segment, color, &mut vertices, &mut indices);
-                }
+        // One run of consecutive visible residues: a hidden residue or a chain break
+        // (> 4.6 Å between consecutive CA atoms) ends the run.
+        let mut segment: Vec<&ResNode> = Vec::new();
+        for node in &nodes {
+            let breaks_chain = node.hidden
+                || segment
+                    .last()
+                    .is_some_and(|prev| node.pos.distance(prev.pos) > 4.6);
+            if breaks_chain {
+                build_segment(&segment, &mut vertices, &mut indices);
                 segment.clear();
             }
-            segment.push(node.clone());
+            if !node.hidden {
+                segment.push(node);
+            }
         }
-        if segment.len() >= 2 {
-            build_segment(&segment, color, &mut vertices, &mut indices);
-        }
+        build_segment(&segment, &mut vertices, &mut indices);
     }
 
     (vertices, indices)
@@ -155,11 +162,11 @@ struct FrameSample {
     half_width: f32,
     half_thick: f32,
     ss: SecondaryStructure,
+    color: [f32; 3],
 }
 
 fn build_segment(
-    raw_nodes: &[ResNode],
-    color: [f32; 3],
+    raw_nodes: &[&ResNode],
     vertices: &mut Vec<RibbonVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -276,6 +283,8 @@ fn build_segment(
                 half_width,
                 half_thick,
                 ss,
+                // One colour per residue: the stretch towards the next residue keeps this one.
+                color: raw_nodes[i].color,
             });
         }
     }
@@ -295,6 +304,7 @@ fn build_segment(
         half_width: lw,
         half_thick: lh,
         ss: last_ss,
+        color: raw_nodes[n - 1].color,
     });
 
     // Compute tangents & orthogonalize `(width_dir, thick_dir)` per sample.
@@ -341,20 +351,24 @@ fn build_segment(
         let slice = &samples[run_start..=run_end];
         match run_ss {
             SecondaryStructure::Helix | SecondaryStructure::Sheet => {
-                emit_sharp_ribbon(slice, color, vertices, indices);
+                emit_sharp_ribbon(slice, vertices, indices);
             }
             SecondaryStructure::Coil => {
-                emit_round_coil(slice, color, vertices, indices);
+                emit_round_coil(slice, vertices, indices);
             }
         }
         run_start = run_end;
     }
 }
 
+/// Slightly darkened tone for the thin side edges and the caps (crisp contrast like PyMOL).
+fn edge_color(color: [f32; 3]) -> [f32; 3] {
+    [color[0] * 0.85, color[1] * 0.85, color[2] * 0.85]
+}
+
 /// Emit a crisp PyMOL-style rectangular ribbon (4 flat faces with hard normals + start/end caps).
 fn emit_sharp_ribbon(
     samples: &[FrameSample],
-    color: [f32; 3],
     vertices: &mut Vec<RibbonVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -375,9 +389,6 @@ fn emit_sharp_ribbon(
         ]
     };
 
-    // Slightly darken the thin side edges for crisp architectural contrast like PyMOL.
-    let edge_color = [color[0] * 0.85, color[1] * 0.85, color[2] * 0.85];
-
     for k in 0..(samples.len() - 1) {
         let s0 = &samples[k];
         let s1 = &samples[k + 1];
@@ -386,36 +397,45 @@ fn emit_sharp_ribbon(
 
         // Sharp creases ACROSS the 4 box edges, but SMOOTH normals ALONG the spline length
         // (c0 uses s0's normal, c1 uses s1's normal) — the exact secret of PyMOL's silky ribbons!
-        let faces: [([Vec3; 4], [Vec3; 4], [f32; 3]); 4] = [
+        // Every quad lists its two `s0` vertices first, so colours blend from residue to residue.
+        let faces: [([Vec3; 4], [Vec3; 4], bool); 4] = [
             (
                 [c0[0], c0[1], c1[1], c1[0]],
                 [s0.thick_dir, s0.thick_dir, s1.thick_dir, s1.thick_dir],
-                color,
+                false,
             ),
             (
                 [c0[2], c0[3], c1[3], c1[2]],
                 [-s0.thick_dir, -s0.thick_dir, -s1.thick_dir, -s1.thick_dir],
-                color,
+                false,
             ),
             (
                 [c0[1], c0[2], c1[2], c1[1]],
                 [s0.width_dir, s0.width_dir, s1.width_dir, s1.width_dir],
-                edge_color,
+                true,
             ),
             (
                 [c0[3], c0[0], c1[0], c1[3]],
                 [-s0.width_dir, -s0.width_dir, -s1.width_dir, -s1.width_dir],
-                edge_color,
+                true,
             ),
         ];
+        let face_colors = [s0.color, s0.color, s1.color, s1.color];
+        let edge_colors = [
+            edge_color(s0.color),
+            edge_color(s0.color),
+            edge_color(s1.color),
+            edge_color(s1.color),
+        ];
 
-        for (quad, normals, col) in faces {
+        for (quad, normals, is_edge) in faces {
+            let colors = if is_edge { edge_colors } else { face_colors };
             let base = vertices.len() as u32;
             for idx in 0..4 {
                 vertices.push(RibbonVertex {
                     position: quad[idx].to_array(),
                     normal: normals[idx].to_array(),
-                    color: col,
+                    color: colors[idx],
                 });
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -431,7 +451,7 @@ fn emit_sharp_ribbon(
         vertices.push(RibbonVertex {
             position: p.to_array(),
             normal: ns,
-            color: edge_color,
+            color: edge_color(first.color),
         });
     }
     indices.extend_from_slice(&[
@@ -451,7 +471,7 @@ fn emit_sharp_ribbon(
         vertices.push(RibbonVertex {
             position: p.to_array(),
             normal: ne,
-            color: edge_color,
+            color: edge_color(last.color),
         });
     }
     indices.extend_from_slice(&[
@@ -467,7 +487,6 @@ fn emit_sharp_ribbon(
 /// Emit a sleek slim cylindrical tube for coil/loop regions.
 fn emit_round_coil(
     samples: &[FrameSample],
-    color: [f32; 3],
     vertices: &mut Vec<RibbonVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -485,7 +504,7 @@ fn emit_round_coil(
             vertices.push(RibbonVertex {
                 position: (s.pos + n * R).to_array(),
                 normal: n.to_array(),
-                color,
+                color: s.color,
             });
         }
     }

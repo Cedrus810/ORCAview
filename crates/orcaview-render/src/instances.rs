@@ -3,12 +3,22 @@ use std::collections::HashSet;
 use bytemuck::{Pod, Zeroable};
 use orcaview_core::{AtomId, QmmmPartition, Selection, Structure, TrackballCamera};
 
-/// Bitflags packed into `AtomInstance::flags`.
+/// Bitflags packed into the low 5 bits of `AtomInstance::flags`.
 pub const FLAG_SELECTED: u32 = 1 << 0;
-pub const FLAG_HOVERED: u32 = 1 << 1;
 pub const FLAG_QM_REGION: u32 = 1 << 2;
 pub const FLAG_ACTIVE_MM: u32 = 1 << 3;
 pub const FLAG_PREVIEW: u32 = 1 << 4;
+
+/// Number of low `flags` bits reserved for the bitflags above.
+const FLAG_BITS: u32 = 5;
+
+/// Pack `flags` together with the atom's position in `Structure::atoms()`. The shader reads
+/// the index back to apply the hover highlight from a uniform, so moving the pointer over
+/// the molecule never rebuilds the instance buffer.
+pub fn pack_flags(flags: u32, index: usize) -> u32 {
+    debug_assert!(flags < (1 << FLAG_BITS));
+    flags | ((index as u32) << FLAG_BITS)
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -17,6 +27,9 @@ pub struct CameraUniform {
     pub proj: [[f32; 4]; 4],
     pub view_proj: [[f32; 4]; 4],
     pub eye_pos: [f32; 4],
+    /// Index (in `Structure::atoms()`) of the hovered atom, or -1 for none.
+    pub hover_index: i32,
+    pub _pad: [u32; 3],
 }
 
 impl CameraUniform {
@@ -30,6 +43,8 @@ impl CameraUniform {
             proj: proj.to_cols_array_2d(),
             view_proj: vp.to_cols_array_2d(),
             eye_pos: [eye.x, eye.y, eye.z, 1.0],
+            hover_index: -1,
+            _pad: [0; 3],
         }
     }
 }
@@ -59,19 +74,16 @@ pub fn build_atom_instances(
     structure: &Structure,
     selection: &Selection,
     qmmm: &QmmmPartition,
-    hovered: Option<AtomId>,
     preview_atoms: Option<&HashSet<AtomId>>,
 ) -> Vec<AtomInstance> {
     structure
         .atoms()
         .iter()
-        .map(|atom| {
+        .enumerate()
+        .map(|(index, atom)| {
             let mut flags = 0u32;
             if selection.contains(atom.id) {
                 flags |= FLAG_SELECTED;
-            }
-            if hovered == Some(atom.id) {
-                flags |= FLAG_HOVERED;
             }
             if qmmm.qm_atoms.contains(&atom.id) {
                 flags |= FLAG_QM_REGION;
@@ -85,7 +97,7 @@ pub fn build_atom_instances(
                 position: atom.position.to_array(),
                 radius: (atom.element.covalent_radius() * 0.48).max(0.24),
                 color: atom.element.cpk_color(),
-                flags,
+                flags: pack_flags(flags, index),
             }
         })
         .collect()

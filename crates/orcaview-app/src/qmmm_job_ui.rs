@@ -126,7 +126,7 @@ impl OrcaViewApp {
                             ui.horizontal(|ui| {
                                 ui.label("QM Charge");
                                 ui.add(
-                                    egui::DragValue::new(&mut self.qmmm.qm_charge).range(-10..=10),
+                                    egui::DragValue::new(&mut self.qmmm.qm_charge).range(-20..=20),
                                 );
                                 ui.label("QM Mult");
                                 ui.add(
@@ -134,6 +134,28 @@ impl OrcaViewApp {
                                         .range(1..=11),
                                 );
                             });
+                            if !self.qmmm.qm_atoms.is_empty() {
+                                let bd = self.qmmm.estimate_qm_charge(&self.structure);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.small(format!("残基核算: {}", bd.summary_line()));
+                                    if self.qmmm.qm_charge != bd.total_charge
+                                        && ui
+                                            .small_button(format!("采用 {:+}", bd.total_charge))
+                                            .clicked()
+                                    {
+                                        self.qmmm.qm_charge = bd.total_charge;
+                                    }
+                                });
+                                if self.qmmm.qm_charge != bd.total_charge {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 110, 90),
+                                        format!(
+                                            "⚠ 手填 QM Charge ({:+}) 与残基核算 ({:+}) 不一致",
+                                            self.qmmm.qm_charge, bd.total_charge
+                                        ),
+                                    );
+                                }
+                            }
 
                             if matches!(
                                 self.qmmm_job.scheme,

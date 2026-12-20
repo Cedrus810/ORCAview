@@ -2,11 +2,16 @@
 // Draws 2 triangles (1 camera-facing quad) per atom instead of 768+ sphere triangles,
 // solving exact ray-sphere intersection in view space and writing exact `@builtin(frag_depth)`.
 
+// Kept in sync with `CameraUniform` in instances.rs and the other scene shaders.
 struct CameraUniform {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
     view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
+    hover_index: i32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0)
@@ -57,7 +62,13 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: InstanceInput) -> VertexOutp
     out.view_pos = view_pos;
     out.radius = inst.radius;
     out.color = inst.color;
-    out.flags = inst.flags;
+    // The low bits are the per-atom flags; the high bits carry the atom's index, matched
+    // against the hover uniform so moving the pointer never rebuilds the instance buffer.
+    var flags = inst.flags & 31u;
+    if (i32(inst.flags >> 5u) == camera.hover_index) {
+        flags |= 2u; // FLAG_HOVERED
+    }
+    out.flags = flags;
     return out;
 }
 

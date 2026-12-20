@@ -348,6 +348,8 @@ impl SceneGpuResources {
                 proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 eye_pos: [0.0, 0.0, 10.0, 1.0],
+                hover_index: -1,
+                _pad: [0; 3],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });

@@ -57,29 +57,6 @@ impl ResultsViewState {
 }
 
 impl OrcaViewApp {
-    /// Load an ORCA `.out` or `_trj.xyz` result into the viewer without resetting the camera
-    /// unless `reframe_camera` is true.
-    pub fn load_orca_result(&mut self, result: OrcaResult, reframe_camera: bool) {
-        let state = ResultsViewState::from_result(result);
-        if let Some(frame) = state.result.frames.get(state.current_frame) {
-            self.structure = frame.structure.clone();
-            self.selection.clear();
-            self.geom_edit = None;
-            if reframe_camera {
-                self.camera.frame_structure(&self.structure);
-            }
-            self.instances_dirty = true;
-        }
-        let n_frames = state.result.frames.len();
-        let n_modes = state.result.vibrations.len();
-        self.status_hint = format!(
-            "已载入 ORCA 结果: {} ({} 帧, {} 个振动模式)",
-            state.result.title, n_frames, n_modes
-        );
-        self.orca_results = Some(state);
-        self.show_results_panel = true;
-    }
-
     pub fn select_result_frame(&mut self, frame_idx: usize) {
         let Some(res_state) = self.orca_results.as_mut() else {
             return;
@@ -590,7 +567,7 @@ fn draw_energy_curve(
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 68, 82)),
     );
 
     let pad_l = 48.0;
@@ -636,7 +613,7 @@ fn draw_energy_curve(
         let y = plot.bottom() - frac * plot.height();
         painter.line_segment(
             [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 60)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 60)),
         );
         let val = y_max * frac as f64;
         painter.text(
@@ -673,7 +650,7 @@ fn draw_energy_curve(
     if pts.len() >= 2 {
         painter.add(egui::Shape::line(
             pts.clone(),
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(80, 185, 255)),
+            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(80, 185, 255)),
         ));
     }
 
@@ -715,7 +692,7 @@ fn draw_ir_spectrum(
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 68, 82)),
     );
 
     let plot = rect.shrink2(egui::vec2(10.0, 14.0));
@@ -750,7 +727,7 @@ fn draw_ir_spectrum(
         .collect();
     painter.add(egui::Shape::line(
         pts,
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(100, 210, 255)),
+        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(100, 210, 255)),
     ));
 
     // Stick markers (highlight selected mode in gold)
@@ -769,7 +746,7 @@ fn draw_ir_spectrum(
         };
         painter.line_segment(
             [egui::pos2(x, plot.bottom()), egui::pos2(x, plot.bottom() - h)],
-            egui::Stroke::new(if is_sel { 2.2 } else { 1.0 }, col),
+            egui::Stroke::new(if is_sel { 2.2 } else { 1.0_f32 }, col),
         );
     }
 
@@ -791,7 +768,7 @@ fn draw_uv_vis_spectrum(ui: &mut egui::Ui, peaks: &[orcaview_core::UvVisPeak]) {
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 68, 82)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 68, 82)),
     );
 
     let plot = rect.shrink2(egui::vec2(10.0, 14.0));
@@ -834,7 +811,7 @@ fn draw_uv_vis_spectrum(ui: &mut egui::Ui, peaks: &[orcaview_core::UvVisPeak]) {
         .collect();
     painter.add(egui::Shape::line(
         pts,
-        egui::Stroke::new(1.6, egui::Color32::from_rgb(220, 130, 255)),
+        egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(220, 130, 255)),
     ));
 
     painter.text(

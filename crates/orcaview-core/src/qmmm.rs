@@ -1,9 +1,88 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AtomId, BondOrder, Structure};
+use crate::{Atom, AtomId, BondOrder, Structure};
+
+/// Key identifying a residue or standalone atom for formal-charge accounting & overrides.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ChargeGroupKey {
+    pub chain_id: String,
+    pub res_seq: i32,
+    pub ins_code: Option<char>,
+    pub res_name: String,
+}
+
+impl ChargeGroupKey {
+    pub fn display_label(&self) -> String {
+        let mut s = if self.chain_id.is_empty() {
+            format!("{}{}", self.res_name, self.res_seq)
+        } else {
+            format!("{}/{}{}", self.chain_id, self.res_name, self.res_seq)
+        };
+        if let Some(ic) = self.ins_code {
+            s.push(ic);
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChargeItemKind {
+    StandardResidue,
+    Histidine,
+    Cysteine,
+    MetalIon,
+    Ligand,
+    Solvent,
+    SmallMolecule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChargeBreakdownItem {
+    pub key: ChargeGroupKey,
+    pub kind: ChargeItemKind,
+    /// Estimated default formal charge (including any N/C-terminus contribution).
+    pub default_charge: i32,
+    /// Effective formal charge after applying user override (if any).
+    pub charge: i32,
+    pub is_overridden: bool,
+    pub needs_confirmation: bool,
+    /// Human-readable note, e.g. "Asp -COO- (-1) · 切开残基，与封端H一致".
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChargeBreakdown {
+    pub items: Vec<ChargeBreakdownItem>,
+    pub total_charge: i32,
+}
+
+impl ChargeBreakdown {
+    /// Compact summary like "B/ASP5 -1，A/ZN301 +2，A/LIG401 0 | 合计 +1".
+    pub fn summary_line(&self) -> String {
+        if self.items.is_empty() {
+            return "QM 区为空".into();
+        }
+        let parts: Vec<String> = self
+            .items
+            .iter()
+            .filter(|it| {
+                it.charge != 0
+                    || it.needs_confirmation
+                    || it.is_overridden
+                    || it.kind == ChargeItemKind::Ligand
+            })
+            .map(|it| format!("{} {:+}", it.key.display_label(), it.charge))
+            .collect();
+        if parts.is_empty() {
+            format!("全中性残基 | 合计 {:+}", self.total_charge)
+        } else {
+            format!("{} | 合计 {:+}", parts.join("，"), self.total_charge)
+        }
+    }
+}
 
 /// Independent QM/MM calculation partition sets.
 /// Display state (hidden water, cartoon mode, camera) MUST NEVER mutate this struct.
@@ -17,6 +96,9 @@ pub struct QmmmPartition {
     pub explicitly_fixed: BTreeSet<AtomId>,
     pub qm_charge: i32,
     pub qm_multiplicity: u32,
+    /// Per-residue / per-ligand user-confirmed formal charges (persisted across edits).
+    #[serde(default)]
+    pub charge_overrides: BTreeMap<ChargeGroupKey, i32>,
     pub orcaff_path: Option<String>,
     /// When an ORCAFF parameter file is bound, topology mutations (add/remove/reorder atoms)
     /// must be locked or explicitly warn that the force-field file will be invalidated.
@@ -66,6 +148,13 @@ pub enum QmmmCheckIssue {
     SuspiciousBoundaryOrder {
         bond: BoundaryBond,
     },
+    ChargeEstimateMismatch {
+        manual_charge: i32,
+        estimated_charge: i32,
+    },
+    UnconfirmedChargeItems {
+        labels: Vec<String>,
+    },
     ElectronParityMismatch {
         qm_electrons: i32,
         multiplicity: u32,
@@ -80,9 +169,23 @@ impl QmmmPartition {
             explicitly_fixed: BTreeSet::new(),
             qm_charge: 0,
             qm_multiplicity: 1,
+            charge_overrides: BTreeMap::new(),
             orcaff_path: None,
             orcaff_topology_locked: false,
         }
+    }
+
+    pub fn set_group_charge_override(&mut self, key: ChargeGroupKey, charge: i32) {
+        self.charge_overrides.insert(key, charge);
+    }
+
+    pub fn clear_group_charge_override(&mut self, key: &ChargeGroupKey) {
+        self.charge_overrides.remove(key);
+    }
+
+    /// Re-sync `self.qm_charge` to match the residue-based auto-accounting total.
+    pub fn sync_charge_from_estimate(&mut self, structure: &Structure) {
+        self.qm_charge = self.estimate_qm_charge(structure).total_charge;
     }
 
     /// Assign an atom to the QM region.
@@ -293,7 +396,165 @@ impl QmmmPartition {
         indices
     }
 
-    /// Pre-export sanity checks: empty QM, missing ORCAFF, aromatic/multiple boundary bonds,
+    /// Auto-account formal charge of the QM region by residue / metal / ligand,
+    /// handling chain N/C termini and QM/MM cut residues consistently with H link-atom capping.
+    pub fn estimate_qm_charge(&self, structure: &Structure) -> ChargeBreakdown {
+        if self.qm_atoms.is_empty() {
+            return ChargeBreakdown::default();
+        }
+
+        let mut total_atoms_per_res: BTreeMap<ChargeGroupKey, usize> = BTreeMap::new();
+        let mut chain_min_max: BTreeMap<String, (i32, i32)> = BTreeMap::new();
+        for atom in structure.atoms() {
+            if let Some(res) = &atom.residue {
+                let key = ChargeGroupKey {
+                    chain_id: res.chain_id.clone(),
+                    res_seq: res.res_seq,
+                    ins_code: res.ins_code,
+                    res_name: res.res_name.clone(),
+                };
+                *total_atoms_per_res.entry(key).or_insert(0) += 1;
+                if !atom.is_hetatm {
+                    chain_min_max
+                        .entry(res.chain_id.clone())
+                        .and_modify(|(mn, mx)| {
+                            *mn = (*mn).min(res.res_seq);
+                            *mx = (*mx).max(res.res_seq);
+                        })
+                        .or_insert((res.res_seq, res.res_seq));
+                }
+            }
+        }
+
+        let boundary_qm_atoms: BTreeSet<AtomId> = self
+            .boundary_bonds(structure)
+            .into_iter()
+            .map(|b| b.qm_atom)
+            .collect();
+
+        let mut qm_groups: BTreeMap<ChargeGroupKey, Vec<&Atom>> = BTreeMap::new();
+        for &id in &self.qm_atoms {
+            let Some(atom) = structure.atom(id) else {
+                continue;
+            };
+            let key = if let Some(res) = &atom.residue {
+                ChargeGroupKey {
+                    chain_id: res.chain_id.clone(),
+                    res_seq: res.res_seq,
+                    ins_code: res.ins_code,
+                    res_name: res.res_name.clone(),
+                }
+            } else {
+                ChargeGroupKey {
+                    chain_id: String::new(),
+                    res_seq: 1,
+                    ins_code: None,
+                    res_name: "MOL".into(),
+                }
+            };
+            qm_groups.entry(key).or_default().push(atom);
+        }
+
+        let mut items = Vec::with_capacity(qm_groups.len());
+        let mut total_charge = 0;
+
+        for (key, atoms) in qm_groups {
+            let res_upper = key.res_name.to_ascii_uppercase();
+            let atom_names: BTreeSet<String> = atoms
+                .iter()
+                .map(|a| a.name.to_ascii_uppercase())
+                .collect();
+            let is_cut = total_atoms_per_res
+                .get(&key)
+                .is_some_and(|&tot| atoms.len() < tot);
+
+            let (kind, mut default_charge, mut needs_confirm, mut notes) =
+                if atoms.len() == 1 && atoms[0].element.is_metal() {
+                    let (q, confirm, desc) = preset_metal_charge(atoms[0].element.0);
+                    (
+                        ChargeItemKind::MetalIon,
+                        q,
+                        confirm,
+                        vec![desc.to_string()],
+                    )
+                } else if matches!(res_upper.as_str(), "HOH" | "WAT" | "TIP3" | "SOL" | "DOD") {
+                    (ChargeItemKind::Solvent, 0, false, vec!["中性水".into()])
+                } else if atoms.iter().all(|a| a.residue.is_none()) {
+                    (
+                        ChargeItemKind::SmallMolecule,
+                        0,
+                        false,
+                        vec!["小分子默认 0".into()],
+                    )
+                } else if atoms.iter().any(|a| a.is_hetatm) {
+                    (
+                        ChargeItemKind::Ligand,
+                        0,
+                        true,
+                        vec!["配体电荷请确认".into()],
+                    )
+                } else {
+                    classify_amino_acid(&res_upper, &atom_names, is_cut)
+                };
+
+            // Chain N-terminus (+1) and C-terminus (-1) when un-cut in QM.
+            if !atoms.iter().any(|a| a.is_hetatm) && atoms.iter().any(|a| a.residue.is_some()) {
+                if let Some(&(min_seq, max_seq)) = chain_min_max.get(&key.chain_id) {
+                    if key.res_seq == min_seq {
+                        if let Some(n_atom) =
+                            atoms.iter().find(|a| a.name.eq_ignore_ascii_case("N"))
+                        {
+                            if !boundary_qm_atoms.contains(&n_atom.id) {
+                                default_charge += 1;
+                                notes.push("N端 -NH3+ (+1)".into());
+                            }
+                        }
+                    }
+                    if key.res_seq == max_seq {
+                        let has_oxt = atom_names.contains("OXT");
+                        let c_atom = atoms.iter().find(|a| a.name.eq_ignore_ascii_case("C"));
+                        if has_oxt
+                            || c_atom.is_some_and(|ca| !boundary_qm_atoms.contains(&ca.id))
+                        {
+                            default_charge -= 1;
+                            notes.push("C端 -COO- (-1)".into());
+                        }
+                    }
+                }
+            }
+
+            if is_cut && kind == ChargeItemKind::StandardResidue && default_charge != 0 {
+                notes.push("切开残基，与封端H一致".into());
+            }
+
+            let (charge, is_overridden) = match self.charge_overrides.get(&key) {
+                Some(&ov) => {
+                    needs_confirm = false;
+                    (ov, true)
+                }
+                None => (default_charge, false),
+            };
+
+            total_charge += charge;
+            items.push(ChargeBreakdownItem {
+                key,
+                kind,
+                default_charge,
+                charge,
+                is_overridden,
+                needs_confirmation: needs_confirm,
+                note: notes.join(" · "),
+            });
+        }
+
+        ChargeBreakdown {
+            items,
+            total_charge,
+        }
+    }
+
+    /// Pre-export sanity checks: empty QM, missing ORCAFF, charge accounting mismatch,
+    /// unconfirmed ligand/His/metal states, aromatic/multiple boundary bonds,
     /// and QM region (including H link atoms) electron-count vs. multiplicity parity.
     pub fn validate(&self, structure: &Structure) -> Vec<QmmmCheckIssue> {
         let mut issues = Vec::new();
@@ -303,6 +564,25 @@ impl QmmmPartition {
         }
         if self.orcaff_path.is_none() {
             issues.push(QmmmCheckIssue::MissingOrcaffFile);
+        }
+
+        let breakdown = self.estimate_qm_charge(structure);
+        if self.qm_charge != breakdown.total_charge {
+            issues.push(QmmmCheckIssue::ChargeEstimateMismatch {
+                manual_charge: self.qm_charge,
+                estimated_charge: breakdown.total_charge,
+            });
+        }
+        let unconfirmed: Vec<String> = breakdown
+            .items
+            .iter()
+            .filter(|it| it.needs_confirmation)
+            .map(|it| it.key.display_label())
+            .collect();
+        if !unconfirmed.is_empty() {
+            issues.push(QmmmCheckIssue::UnconfirmedChargeItems {
+                labels: unconfirmed,
+            });
         }
 
         let boundaries = self.boundary_bonds(structure);
@@ -371,6 +651,107 @@ impl QmmmPartition {
     }
 }
 
+fn preset_metal_charge(z: u8) -> (i32, bool, &'static str) {
+    match z {
+        11 => (1, false, "Na+ (+1)"),
+        12 => (2, false, "Mg2+ (+2)"),
+        19 => (1, false, "K+ (+1)"),
+        20 => (2, false, "Ca2+ (+2)"),
+        26 => (2, true, "Fe 默认 +2（请确认 Fe2+/Fe3+）"),
+        29 => (2, true, "Cu 默认 +2（请确认 Cu+/Cu2+）"),
+        30 => (2, false, "Zn2+ (+2)"),
+        _ => (2, true, "金属氧化态请确认"),
+    }
+}
+
+fn classify_amino_acid(
+    res_upper: &str,
+    atom_names: &BTreeSet<String>,
+    is_cut: bool,
+) -> (ChargeItemKind, i32, bool, Vec<String>) {
+    let has_any = |names: &[&str]| names.iter().any(|&n| atom_names.contains(n));
+
+    match res_upper {
+        "ASP" => {
+            if !is_cut || has_any(&["CG", "OD1", "OD2"]) {
+                (ChargeItemKind::StandardResidue, -1, false, vec!["Asp -COO- (-1)".into()])
+            } else {
+                (ChargeItemKind::StandardResidue, 0, false, vec!["仅骨架片段 (0)".into()])
+            }
+        }
+        "GLU" => {
+            if !is_cut || has_any(&["CD", "OE1", "OE2"]) {
+                (ChargeItemKind::StandardResidue, -1, false, vec!["Glu -COO- (-1)".into()])
+            } else {
+                (ChargeItemKind::StandardResidue, 0, false, vec!["仅骨架片段 (0)".into()])
+            }
+        }
+        "ASH" | "GLH" => (
+            ChargeItemKind::StandardResidue,
+            0,
+            false,
+            vec!["质子化中性羧基 (0)".into()],
+        ),
+        "LYS" => {
+            if !is_cut || has_any(&["NZ", "CE"]) {
+                (ChargeItemKind::StandardResidue, 1, false, vec!["Lys -NH3+ (+1)".into()])
+            } else {
+                (ChargeItemKind::StandardResidue, 0, false, vec!["仅骨架片段 (0)".into()])
+            }
+        }
+        "LYN" => (
+            ChargeItemKind::StandardResidue,
+            0,
+            false,
+            vec!["去质子化中性 Lys (0)".into()],
+        ),
+        "ARG" => {
+            if !is_cut || has_any(&["CZ", "NH1", "NH2", "NE"]) {
+                (ChargeItemKind::StandardResidue, 1, false, vec!["Arg 胍基 (+1)".into()])
+            } else {
+                (ChargeItemKind::StandardResidue, 0, false, vec!["仅骨架片段 (0)".into()])
+            }
+        }
+        "HIP" => (
+            ChargeItemKind::Histidine,
+            1,
+            false,
+            vec!["HIP 双质子化 (+1)".into()],
+        ),
+        "HID" | "HIE" => (
+            ChargeItemKind::Histidine,
+            0,
+            false,
+            vec![format!("{res_upper} 中性 (0)")],
+        ),
+        "HIS" => {
+            if !is_cut || has_any(&["CG", "ND1", "NE2", "CD2", "CE1"]) {
+                (
+                    ChargeItemKind::Histidine,
+                    0,
+                    true,
+                    vec!["His 默认 HID/HIE(0)，可切 HIP(+1)".into()],
+                )
+            } else {
+                (ChargeItemKind::StandardResidue, 0, false, vec!["仅骨架片段 (0)".into()])
+            }
+        }
+        "CYM" => (
+            ChargeItemKind::Cysteine,
+            -1,
+            false,
+            vec!["CYM 硫负离子 (-1)".into()],
+        ),
+        "CYS" | "CYX" => (
+            ChargeItemKind::Cysteine,
+            0,
+            false,
+            vec!["Cys 中性 (0，配位金属时可改 -1)".into()],
+        ),
+        _ => (ChargeItemKind::StandardResidue, 0, false, vec!["中性残基".into()]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +801,55 @@ mod tests {
             .validate(&s)
             .iter()
             .any(|i| matches!(i, QmmmCheckIssue::ElectronParityMismatch { .. })));
+    }
+
+    #[test]
+    fn test_charge_accounting_catches_even_charge_error_and_termini() {
+        let pdb = include_str!("../../../samples/helix_pocket.pdb");
+        let s = crate::io::pdb::parse_pdb(pdb, "helix_pocket").unwrap();
+        let mut part = QmmmPartition::new();
+        part.orcaff_path = Some("helix.ORCAFF.prms".into());
+
+        // Cut ASP B 5 sidechain (CB, CG, OD1, OD2) + ZN A 301 (+2) + LIG A 401 (0)
+        for atom in s.atoms() {
+            if let Some(res) = &atom.residue {
+                let is_asp_sc = res.chain_id == "B" && res.res_seq == 5 && atom.name != "CA";
+                let is_zn = res.res_name == "ZN";
+                let is_lig = res.res_name == "LIG";
+                if is_asp_sc || is_zn || is_lig {
+                    part.add_qm(atom.id);
+                }
+            }
+        }
+
+        let bd = part.estimate_qm_charge(&s);
+        assert_eq!(bd.total_charge, 1); // ASP(-1) + ZN(+2) + LIG(0) = +1
+
+        // Off by -2 (parity check alone cannot catch this, but charge accounting catches it!)
+        part.qm_charge = -1;
+        assert!(part.validate(&s).iter().any(|i| matches!(
+            i,
+            QmmmCheckIssue::ChargeEstimateMismatch {
+                manual_charge: -1,
+                estimated_charge: 1
+            }
+        )));
+
+        // Override ligand to -1 (phenolate) => total becomes 0, sync qm_charge -> clean!
+        part.set_group_charge_override(
+            ChargeGroupKey {
+                chain_id: "A".into(),
+                res_seq: 401,
+                ins_code: None,
+                res_name: "LIG".into(),
+            },
+            -1,
+        );
+        part.sync_charge_from_estimate(&s);
+        assert_eq!(part.qm_charge, 0);
+        assert!(!part
+            .validate(&s)
+            .iter()
+            .any(|i| matches!(i, QmmmCheckIssue::ChargeEstimateMismatch { .. })));
     }
 }

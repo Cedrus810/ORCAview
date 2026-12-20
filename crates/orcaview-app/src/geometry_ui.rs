@@ -144,7 +144,7 @@ impl OrcaViewApp {
                     };
                     let color = egui::Color32::from_rgb(235, 115, 255);
                     draw_dashed_line(&painter, pa, pb, color);
-                    painter.line_segment([pb, pc], egui::Stroke::new(2.2, color));
+                    painter.line_segment([pb, pc], egui::Stroke::new(2.2_f32, color));
                     draw_dashed_line(&painter, pc, pd, color);
                     let mid = egui::pos2((pb.x + pc.x) * 0.5, (pb.y + pc.y) * 0.5 - 14.0);
                     draw_pill_label(&painter, mid, &text, color);
@@ -490,7 +490,7 @@ fn draw_dashed_line(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, color
     while dist < len {
         let p0 = a + dir * dist;
         let p1 = a + dir * (dist + dash).min(len);
-        painter.line_segment([p0, p1], egui::Stroke::new(1.6, color));
+        painter.line_segment([p0, p1], egui::Stroke::new(1.6_f32, color));
         dist += dash + gap;
     }
 }
@@ -505,6 +505,6 @@ fn draw_pill_label(painter: &egui::Painter, center: egui::Pos2, text: &str, bord
         4.0,
         egui::Color32::from_rgba_unmultiplied(18, 22, 28, 215),
     );
-    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, border));
+    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, border));
     painter.galley(rect.min + pad, galley, egui::Color32::WHITE);
 }

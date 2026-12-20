@@ -114,22 +114,6 @@ impl SurfaceViewState {
 }
 
 impl OrcaViewApp {
-    pub fn load_cube_data(&mut self, cube: CubeData) {
-        let title = cube.title.clone();
-        let dims = cube.dims;
-        self.structure = cube.structure.clone();
-        self.selection.clear();
-        self.geom_edit = None;
-        self.camera.frame_structure(&self.structure);
-        self.surface_state = Some(SurfaceViewState::from_cube(cube));
-        self.show_surface_panel = true;
-        self.instances_dirty = true;
-        self.status_hint = format!(
-            "已载入 Cube 轨道/密度: {title} ({}×{}×{} 网格)",
-            dims[0], dims[1], dims[2]
-        );
-    }
-
     pub fn draw_surface_panel(&mut self, ctx: &egui::Context) {
         if !self.show_surface_panel {
             return;
@@ -324,7 +308,7 @@ fn draw_colorbar(ui: &mut egui::Ui, colormap: SurfaceColorMap, vmin: f32, vmax: 
         );
         painter.rect_filled(r, 0.0, c);
     }
-    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, egui::Color32::GRAY));
+    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, egui::Color32::GRAY));
     ui.horizontal(|ui| {
         ui.small(format!("{vmin:+.3}"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

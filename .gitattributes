@@ -1,0 +1,6 @@
+# The repo is checked out on Windows but built and run from WSL, where CRLF line endings
+# break Makefiles and shell scripts. Keep every text file LF in all working trees.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

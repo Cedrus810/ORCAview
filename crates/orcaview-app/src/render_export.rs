@@ -424,7 +424,6 @@ impl OrcaViewApp {
                                 sel_ref,
                                 &self.qmmm,
                                 None,
-                                None,
                                 &self.display,
                             );
                             let ribbon = build_cartoon_mesh(&self.structure, &self.display);

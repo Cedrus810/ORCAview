@@ -3,9 +3,15 @@ use std::path::Path;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::{OrcaJobSpec, PinnedMeasurement, QmmmPartition, Selection, Structure, TrackballCamera};
+use crate::{
+    AtomId, OrcaJobSpec, PinnedMeasurement, QmmmPartition, Selection, Structure, TrackballCamera,
+};
 
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Serializable camera snapshot so reopening a project restores the exact viewpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +49,8 @@ impl CameraSnapshot {
 }
 
 /// Complete ORCAview workspace project (`.orcaview.json`), preserving structure, stable `AtomId`s,
-/// camera viewpoint, selection, QM/MM partition, pinned measurements, and ORCA job settings.
+/// camera viewpoint, selection, QM/MM partition, pinned measurements, display state, and ORCA job
+/// settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectFile {
     pub schema_version: u32,
@@ -57,6 +64,16 @@ pub struct ProjectFile {
     pub display_scope: String,
     pub show_solvent: bool,
     pub show_cartoon: bool,
+    /// `ColorMode` name; anything unknown falls back to element colours.
+    #[serde(default)]
+    pub color_mode: String,
+    #[serde(default = "default_true")]
+    pub show_hydrogen: bool,
+    #[serde(default = "default_true")]
+    pub show_ions: bool,
+    /// Atoms hidden through "hide selected" / "show only selected".
+    #[serde(default)]
+    pub hidden_atoms: Vec<AtomId>,
 }
 
 impl ProjectFile {
@@ -111,10 +128,22 @@ mod tests {
             display_scope: "AllEnvironment".into(),
             show_solvent: true,
             show_cartoon: true,
+            color_mode: "Residue".into(),
+            show_hydrogen: false,
+            show_ions: true,
+            hidden_atoms: vec![AtomId(7)],
         };
         let txt = serde_json::to_string(&proj).unwrap();
         let back: ProjectFile = serde_json::from_str(&txt).unwrap();
         assert_eq!(back.schema_version, PROJECT_SCHEMA_VERSION);
         assert_eq!(back.structure.atom_count(), 2);
+        assert_eq!(back.color_mode, "Residue");
+        assert_eq!(back.hidden_atoms, vec![AtomId(7)]);
+
+        // Projects saved before the display fields existed keep hydrogens and ions visible.
+        let legacy = txt.replace(r#""color_mode":"Residue","#, "").replace(r#""show_hydrogen":false,"#, "");
+        let back: ProjectFile = serde_json::from_str(&legacy).unwrap();
+        assert!(back.show_hydrogen && back.show_ions);
+        assert_eq!(back.color_mode, "");
     }
 }

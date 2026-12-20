@@ -1,10 +1,15 @@
 // Smooth shaded protein backbone ribbon/cartoon shader.
 
+// Kept in sync with `CameraUniform` in instances.rs and the other scene shaders.
 struct CameraUniform {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
     view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
+    hover_index: i32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0)

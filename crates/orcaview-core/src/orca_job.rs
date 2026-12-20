@@ -706,6 +706,22 @@ impl OrcaJobSpec {
                             bond.qm_atom, bond.mm_atom, bond.order
                         ),
                     ),
+                    QmmmCheckIssue::ChargeEstimateMismatch {
+                        manual_charge,
+                        estimated_charge,
+                    } => (
+                        IssueSeverity::Warning,
+                        format!(
+                            "QM 区手填电荷 ({manual_charge:+}) 与残基核算合计 ({estimated_charge:+}) 不一致，请核对质子化状态或配体电荷。"
+                        ),
+                    ),
+                    QmmmCheckIssue::UnconfirmedChargeItems { labels } => (
+                        IssueSeverity::Warning,
+                        format!(
+                            "QM 区含待确认电荷/质子化项（{}），请在 QM/MM 面板明细中核对。",
+                            labels.join("、")
+                        ),
+                    ),
                     QmmmCheckIssue::ElectronParityMismatch {
                         qm_electrons,
                         multiplicity,

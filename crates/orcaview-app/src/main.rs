@@ -2,6 +2,7 @@ mod app;
 mod builder_ui;
 mod compound_ui;
 mod file_io;
+mod file_picker;
 mod geometry_ui;
 mod input;
 mod job_setup;

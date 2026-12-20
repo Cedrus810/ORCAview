@@ -291,7 +291,7 @@ fn draw_short_dash(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, color:
     while t < len {
         let p0 = a + dir * t;
         let p1 = a + dir * (t + 4.0).min(len);
-        painter.line_segment([p0, p1], egui::Stroke::new(1.3, color));
+        painter.line_segment([p0, p1], egui::Stroke::new(1.3_f32, color));
         t += 8.0;
     }
 }
