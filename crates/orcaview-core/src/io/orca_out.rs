@@ -48,6 +48,49 @@ pub struct ThermochemistrySummary {
     pub gibbs_free_energy_eh: Option<f64>,
 }
 
+/// Ratio of the two magnitudes ORCA prints (1.671993519 D / 0.657799526 a.u.).
+const DEBYE_PER_AU: f64 = 2.541798;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OrbitalLevel {
+    /// Number used by ORCA and `orca_plot`, from 0 within each spin channel.
+    pub index: usize,
+    pub occupation: f64,
+    pub energy_eh: f64,
+    pub energy_ev: f64,
+}
+
+/// Last `ORBITAL ENERGIES` table of the output. ORCA prints only the first few virtual levels.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrbitalLevels {
+    /// Restricted orbitals, or spin up if `beta` is not empty.
+    pub alpha: Vec<OrbitalLevel>,
+    pub beta: Vec<OrbitalLevel>,
+}
+
+impl OrbitalLevels {
+    pub fn is_unrestricted(&self) -> bool {
+        !self.beta.is_empty()
+    }
+
+    pub fn channel(&self, beta: bool) -> &[OrbitalLevel] {
+        if beta {
+            &self.beta
+        } else {
+            &self.alpha
+        }
+    }
+
+    /// Positions of the highest occupied and lowest empty level of one spin channel. Singly
+    /// occupied orbitals of a restricted open-shell calculation count as occupied.
+    pub fn frontier(&self, beta: bool) -> (Option<usize>, Option<usize>) {
+        let levels = self.channel(beta);
+        let lumo = levels.iter().position(|level| level.occupation == 0.0);
+        let occupied = lumo.unwrap_or(levels.len());
+        (occupied.checked_sub(1), lumo)
+    }
+}
+
 /// Parsed ORCA calculation result (supports complete, in-progress, or interrupted outputs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrcaResult {
@@ -59,9 +102,22 @@ pub struct OrcaResult {
     pub uv_vis_peaks: Vec<UvVisPeak>,
     pub mulliken_charges: Vec<f64>,
     pub loewdin_charges: Vec<f64>,
+    /// Spin populations, only printed for open-shell calculations.
+    #[serde(default)]
+    pub mulliken_spins: Vec<f64>,
+    #[serde(default)]
+    pub loewdin_spins: Vec<f64>,
+    #[serde(default)]
+    pub orbitals: OrbitalLevels,
     /// Mayer bond orders `(atom_idx_a, atom_idx_b, bond_order)`.
     pub mayer_bonds: Vec<(usize, usize, f64)>,
     pub dipole_debye: Option<f64>,
+    /// Dipole vector in Debye, pointing from negative to positive charge.
+    #[serde(default)]
+    pub dipole_vector_debye: Option<[f64; 3]>,
+    /// Computed `<S**2>` of an unrestricted calculation.
+    #[serde(default)]
+    pub s_squared: Option<f64>,
     pub thermochemistry: Option<ThermochemistrySummary>,
     pub missing_items: Vec<String>,
 }
@@ -93,9 +149,16 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
         std::collections::BTreeMap::new();
     let mut mulliken_charges: Vec<f64> = Vec::new();
     let mut loewdin_charges: Vec<f64> = Vec::new();
+    let mut mulliken_spins: Vec<f64> = Vec::new();
+    let mut loewdin_spins: Vec<f64> = Vec::new();
+    let mut orbitals = OrbitalLevels::default();
     let mut mayer_bonds: Vec<(usize, usize, f64)> = Vec::new();
     let mut uv_vis_peaks: Vec<UvVisPeak> = Vec::new();
     let mut dipole_debye: Option<f64> = None;
+    let mut dipole_vector_debye: Option<[f64; 3]> = None;
+    let mut s_squared: Option<f64> = None;
+    let mut charge: Option<i32> = None;
+    let mut multiplicity: Option<u32> = None;
     let mut thermo = ThermochemistrySummary::default();
 
     let mut i = 0;
@@ -292,14 +355,44 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
         }
 
         // 6. Mulliken / Loewdin atomic charges
-        if trimmed == "MULLIKEN ATOMIC CHARGES" || trimmed == "LOEWDIN ATOMIC CHARGES" {
-            let is_mulliken = trimmed.starts_with("MULLIKEN");
-            let target = if is_mulliken {
-                &mut mulliken_charges
+        if let Some(values) = trimmed.strip_prefix("Total Dipole Moment") {
+            let au: Vec<f64> = values
+                .trim_start_matches([' ', ':'])
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            if let [x, y, z] = au[..] {
+                dipole_vector_debye = Some([x, y, z].map(|v| v * DEBYE_PER_AU));
+            }
+        }
+        // ` Total Charge           Charge          ....    0`
+        if let Some((name, value)) = trimmed.split_once("....") {
+            if name.starts_with("Total Charge") {
+                charge = value.trim().parse().ok().or(charge);
+            } else if name.starts_with("Multiplicity") {
+                multiplicity = value.trim().parse().ok().or(multiplicity);
+            }
+        }
+        if trimmed.starts_with("Expectation value of <S**2>") {
+            s_squared = trimmed.rsplit(':').next().and_then(|v| v.trim().parse().ok());
+        }
+
+        if trimmed == "ORBITAL ENERGIES" {
+            (orbitals, i) = parse_orbital_energies(&lines, i + 1);
+            continue;
+        }
+
+        let population = trimmed
+            .strip_suffix(" AND SPIN POPULATIONS")
+            .unwrap_or(trimmed);
+        if population == "MULLIKEN ATOMIC CHARGES" || population == "LOEWDIN ATOMIC CHARGES" {
+            let (target, spins) = if population.starts_with("MULLIKEN") {
+                (&mut mulliken_charges, &mut mulliken_spins)
             } else {
-                &mut loewdin_charges
+                (&mut loewdin_charges, &mut loewdin_spins)
             };
             target.clear();
+            spins.clear();
             i += 1;
             while i < lines.len() {
                 let cl = lines[i].trim();
@@ -313,9 +406,9 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
                         .and_then(|s| s.parse::<usize>().ok())
                         .is_some();
                     if has_idx {
-                        if let Some(val) = rhs.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
-                            target.push(val);
-                        }
+                        let mut values = rhs.split_whitespace().map_while(|s| s.parse::<f64>().ok());
+                        target.extend(values.next());
+                        spins.extend(values.next());
                     }
                 }
                 i += 1;
@@ -484,6 +577,11 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
         });
     }
 
+    for frame in &mut frames {
+        frame.structure.charge = charge.unwrap_or(frame.structure.charge);
+        frame.structure.multiplicity = multiplicity.unwrap_or(frame.structure.multiplicity);
+    }
+
     let mut missing_items = Vec::new();
     if !terminated_normally {
         missing_items.push("任务尚未正常结束（文件可能仍在写入或中途中断，已载入最后一个完整帧）".into());
@@ -509,11 +607,55 @@ pub fn parse_orca_out(input: &str, title: &str) -> Result<OrcaResult, IoError> {
         uv_vis_peaks,
         mulliken_charges,
         loewdin_charges,
+        mulliken_spins,
+        loewdin_spins,
+        orbitals,
         mayer_bonds,
         dipole_debye,
+        dipole_vector_debye,
+        s_squared,
         thermochemistry: if has_thermo { Some(thermo) } else { None },
         missing_items,
     })
+}
+
+/// Read the table that starts after the `ORBITAL ENERGIES` heading; also returns the line
+/// after it. The table ends at the first line that is neither a level nor a heading.
+fn parse_orbital_energies(lines: &[&str], mut i: usize) -> (OrbitalLevels, usize) {
+    let mut levels = OrbitalLevels::default();
+    let mut beta = false;
+    while let Some(line) = lines.get(i) {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        let level = match columns.as_slice() {
+            [index, occupation, eh, ev] => (|| {
+                Some(OrbitalLevel {
+                    index: index.parse().ok()?,
+                    occupation: occupation.parse().ok()?,
+                    energy_eh: eh.parse().ok()?,
+                    energy_ev: ev.parse().ok()?,
+                })
+            })(),
+            _ => None,
+        };
+        match level {
+            Some(level) if beta => levels.beta.push(level),
+            Some(level) => levels.alpha.push(level),
+            None => {
+                let text = line.trim();
+                beta |= text == "SPIN DOWN ORBITALS";
+                let heading = text.is_empty()
+                    || text.starts_with("---") && levels.alpha.is_empty()
+                    || text.starts_with("NO ")
+                    || text.starts_with("SPIN ")
+                    || text.starts_with("*Only the first");
+                if !heading {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    (levels, i)
 }
 
 fn parse_eh_value(line: &str) -> Option<f64> {
@@ -612,8 +754,13 @@ pub fn parse_orca_trj_xyz(input: &str, title: &str) -> Result<OrcaResult, IoErro
         uv_vis_peaks: Vec::new(),
         mulliken_charges: Vec::new(),
         loewdin_charges: Vec::new(),
+        mulliken_spins: Vec::new(),
+        loewdin_spins: Vec::new(),
+        orbitals: OrbitalLevels::default(),
         mayer_bonds: Vec::new(),
         dipole_debye: None,
+        dipole_vector_debye: None,
+        s_squared: None,
         thermochemistry: None,
         missing_items: Vec::new(),
     })
@@ -639,6 +786,61 @@ fn extract_energy_from_comment(comment: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shortened from a real ORCA 6.1.1 output of the OH radical.
+    const OH_RADICAL: &str = "\
+ Total Charge           Charge          ....    0
+ Multiplicity           Mult            ....    2
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  O      0.000000    0.000000    0.000000
+  H      0.000000    0.000000    0.980000
+
+----------------
+ORBITAL ENERGIES
+----------------
+                 SPIN UP ORBITALS
+  NO   OCC          E(Eh)            E(eV)
+   0   1.0000     -18.807409      -511.7756
+   1   1.0000      -0.260601        -7.0913
+   2   0.0000       0.032038         0.8718
+*Only the first 1 virtual orbitals were printed.
+
+                 SPIN DOWN ORBITALS
+  NO   OCC          E(Eh)            E(eV)
+   0   1.0000     -18.784126      -511.1421
+   1   0.0000      -0.205520        -5.5925
+*Only the first 1 virtual orbitals were printed.
+
+--------------------------------------------
+MULLIKEN ATOMIC CHARGES AND SPIN POPULATIONS
+--------------------------------------------
+   0 O :   -0.172843    1.025144
+   1 H :    0.172843   -0.025144
+Sum of atomic charges         :    0.0000000
+Sum of atomic spin populations:    1.0000000
+
+Expectation value of <S**2>     :     0.751573
+Total Dipole Moment    :      0.000000000      -0.000000000       0.657799526
+Magnitude (Debye)      :      1.671993519
+";
+
+    #[test]
+    fn open_shell_orbitals_charges_and_spins() {
+        let res = parse_orca_out(OH_RADICAL, "oh").unwrap();
+        assert_eq!(res.orbitals.alpha.len(), 3);
+        assert_eq!(res.orbitals.beta.len(), 2);
+        assert_eq!(res.orbitals.frontier(false), (Some(1), Some(2)));
+        assert_eq!(res.orbitals.frontier(true), (Some(0), Some(1)));
+        assert_eq!(res.orbitals.beta[1].energy_ev, -5.5925);
+        assert_eq!(res.mulliken_charges, [-0.172843, 0.172843]);
+        assert_eq!(res.mulliken_spins, [1.025144, -0.025144]);
+        assert!(res.loewdin_charges.is_empty());
+        assert_eq!(res.s_squared, Some(0.751573));
+        let last = &res.last_frame().unwrap().structure;
+        assert_eq!((last.charge, last.multiplicity), (0, 2));
+        assert!((res.dipole_vector_debye.unwrap()[2] - 1.671993519).abs() < 1e-5);
+    }
 
     #[test]
     fn test_parse_mini_orca_out_and_normal_modes() {

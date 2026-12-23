@@ -4,7 +4,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtomId, OrcaJobSpec, PinnedMeasurement, QmmmPartition, Selection, Structure, TrackballCamera,
+    AtomId, NamedSelection, OrcaJobSpec, PinnedMeasurement, QmmmPartition, Selection, Structure, TrackballCamera,
 };
 
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
@@ -74,6 +74,8 @@ pub struct ProjectFile {
     /// Atoms hidden through "hide selected" / "show only selected".
     #[serde(default)]
     pub hidden_atoms: Vec<AtomId>,
+    #[serde(default)]
+    pub named_selections: Vec<NamedSelection>,
 }
 
 impl ProjectFile {
@@ -132,6 +134,10 @@ mod tests {
             show_hydrogen: false,
             show_ions: true,
             hidden_atoms: vec![AtomId(7)],
+            named_selections: vec![NamedSelection {
+                name: "口袋".into(),
+                atoms: vec![AtomId(2), AtomId(1)],
+            }],
         };
         let txt = serde_json::to_string(&proj).unwrap();
         let back: ProjectFile = serde_json::from_str(&txt).unwrap();
@@ -139,6 +145,7 @@ mod tests {
         assert_eq!(back.structure.atom_count(), 2);
         assert_eq!(back.color_mode, "Residue");
         assert_eq!(back.hidden_atoms, vec![AtomId(7)]);
+        assert_eq!(back.named_selections, proj.named_selections);
 
         // Projects saved before the display fields existed keep hydrogens and ions visible.
         let legacy = txt.replace(r#""color_mode":"Residue","#, "").replace(r#""show_hydrogen":false,"#, "");

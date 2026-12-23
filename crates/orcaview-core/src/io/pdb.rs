@@ -77,10 +77,7 @@ pub fn parse_pdb(input: &str, title: impl Into<String>) -> Result<Structure, IoE
         let element = if !elem_str.is_empty() {
             Element::from_symbol(elem_str)
         } else {
-            // Fallback: infer from atom name prefix.
-            let prefix: String = name.chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect();
-            Element::from_symbol(&prefix)
-                .or_else(|| prefix.chars().next().and_then(|c| Element::from_symbol(&c.to_string())))
+            element_from_atom_name(&line[12..16], &res_name, is_hetatm)
         }
         .unwrap_or(Element::C);
 
@@ -152,6 +149,28 @@ fn assign_secondary_structure_from_ca(structure: &mut Structure) {
     }
 }
 
+/// Element of a record without an element column. Two-letter symbols start in column 13, so
+/// ` CA ` is an alpha carbon and `CA  ` calcium. Names in ATOM records are often shifted left,
+/// and protein and nucleic acid atoms there are all one-letter elements.
+fn element_from_atom_name(raw: &str, res_name: &str, is_hetatm: bool) -> Option<Element> {
+    let letters: String = raw.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if letters.eq_ignore_ascii_case(res_name) {
+        // Single-atom ions such as ZN / ZN.
+        if let Some(element) = Element::from_symbol(&letters) {
+            return Some(element);
+        }
+    }
+    // Four-character hydrogen names (`HG11`) also fill column 13.
+    let long_hydrogen = raw.trim().len() == 4 && raw.starts_with(['H', 'h']);
+    if is_hetatm && !long_hydrogen && raw.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        let symbol: String = raw.chars().take(2).collect();
+        if let Some(element) = Element::from_symbol(&symbol) {
+            return Some(element);
+        }
+    }
+    Element::from_symbol(letters.get(..1)?)
+}
+
 fn slice_trim(s: &str, start: usize, end: usize) -> &str {
     if start >= s.len() {
         ""
@@ -220,6 +239,28 @@ fn parse_f32_opt(s: &str, start: usize, end: usize) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn element_is_inferred_from_name_columns() {
+        for (raw, res, hetatm, symbol) in [
+            (" CA ", "ALA", false, "C"),
+            ("CA  ", "ALA", false, "C"),
+            ("CA  ", " CA", true, "Ca"),
+            (" CD1", "LEU", false, "C"),
+            (" NE2", "HIS", false, "N"),
+            ("HG11", "VAL", false, "H"),
+            ("HO2'", "LIG", true, "H"),
+            ("1HB ", "ALA", false, "H"),
+            ("FE  ", "HEM", true, "Fe"),
+            ("CL1 ", "LIG", true, "Cl"),
+            ("PD  ", "LIG", true, "Pd"),
+            (" C1 ", "LIG", true, "C"),
+            ("ZN  ", "ZN", false, "Zn"),
+        ] {
+            let element = element_from_atom_name(raw, res.trim(), hetatm);
+            assert_eq!(element.map(Element::symbol), Some(symbol), "{raw:?} {res}");
+        }
+    }
 
     #[test]
     fn test_parse_mini_pocket_preserves_chains_and_bfactor() {

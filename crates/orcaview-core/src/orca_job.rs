@@ -624,6 +624,20 @@ impl OrcaJobSpec {
             || m.ends_with("-v")
     }
 
+    /// True for HF and well-known hybrid / double-hybrid functionals, which need RIJCOSX or RI-JK
+    /// rather than RI-J alone. Unknown names return false so no warning is raised on a guess.
+    pub fn method_has_hf_exchange(&self) -> bool {
+        let m = self.method.trim().to_ascii_lowercase();
+        const HYBRIDS: &[&str] = &[
+            "hf", "b3lyp", "b3pw91", "pbe0", "revpbe0", "m06", "m062x", "m06-2x", "tpssh", "tpss0",
+            "r2scanh", "r2scan0", "r2scan50", "cam-b3lyp", "bhandhlyp", "x3lyp", "pw6b95", "b2plyp",
+            "pwpb95", "mp2", "ri-mp2",
+        ];
+        // Families whose names carry suffixes (wB97X-D3BJ, wB97M-V, DSD-PBEP86, B3LYP-D3 ...).
+        const PREFIXES: &[&str] = &["wb97", "dsd-", "b3lyp-", "pbe0-", "b2plyp-", "dlpno-"];
+        HYBRIDS.contains(&m.as_str()) || PREFIXES.iter().any(|p| m.starts_with(p))
+    }
+
     /// Estimated total nominal memory in GB (`nprocs * maxcore_mb / 1024`).
     pub fn total_memory_gb(&self) -> f32 {
         (self.nprocs.max(1) as f32 * self.maxcore_mb as f32) / 1024.0
@@ -683,6 +697,17 @@ impl OrcaJobSpec {
                     "方法 {} 已内置色散校正，额外叠加 {} 可能导致 ORCA 报错或重复计算。",
                     self.method.trim(),
                     self.dispersion.label()
+                ),
+            });
+        }
+
+        // ORCA 6.1.1 aborts B3LYP + `RI def2/J` with "RI is on but the HF exchange must be handled somehow".
+        if self.ri_approx == RiApprox::Ri && !self.method_bundles_basis() && self.method_has_hf_exchange() {
+            issues.push(OrcaValidationIssue {
+                severity: IssueSeverity::Warning,
+                message: format!(
+                    "{} 含 HF 交换，单独的 RI 只近似库仑项，ORCA 会报错退出；请改用 RIJCOSX 或 RI-JK。",
+                    self.method.trim()
                 ),
             });
         }
@@ -1049,10 +1074,10 @@ impl OrcaJobSpec {
                     continue;
                 }
                 if !ov.gto.trim().is_empty() {
-                    lines.push(format!("  NewGTO \"{el}\" \"{}\" end", ov.gto.trim()));
+                    lines.push(format!("  NewGTO {el} \"{}\" end", ov.gto.trim()));
                 }
                 if !ov.ecp.trim().is_empty() {
-                    lines.push(format!("  NewECP \"{el}\" \"{}\" end", ov.ecp.trim()));
+                    lines.push(format!("  NewECP {el} \"{}\" end", ov.ecp.trim()));
                 }
             }
             lines.push("end".into());
@@ -1362,5 +1387,44 @@ mod tests {
         assert!(issues
             .iter()
             .any(|i| i.severity == IssueSeverity::Error && i.message.contains("已删除的原子")));
+    }
+
+    /// Element symbols are bare in `%basis` (ORCA 6.1.1 rejects `NewGTO "C"` with
+    /// "atomic number of element name expected in AddGTOs").
+    #[test]
+    fn test_element_basis_override_uses_bare_element_symbol() {
+        let s = sample_h2o();
+        let mut spec = OrcaJobSpec::default();
+        spec.method = "B3LYP".into();
+        spec.basis = "def2-SVP".into();
+        spec.element_basis_overrides = vec![ElementBasisOverride {
+            element: "O".into(),
+            gto: "def2-TZVP".into(),
+            ecp: "def2-ECP".into(),
+        }];
+        let inp = spec.render_orca_input(&s, &QmmmPartition::new());
+        assert!(inp.contains("  NewGTO O \"def2-TZVP\" end"), "{inp}");
+        assert!(inp.contains("  NewECP O \"def2-ECP\" end"), "{inp}");
+    }
+
+    #[test]
+    fn test_ri_j_with_hybrid_functional_warns() {
+        let s = sample_h2o();
+        let qmmm = QmmmPartition::new();
+        let mut spec = OrcaJobSpec::default();
+        spec.method = "B3LYP".into();
+        spec.basis = "def2-SVP".into();
+        spec.ri_approx = RiApprox::Ri;
+        let warns = |spec: &OrcaJobSpec| {
+            spec.validate(&s, &qmmm)
+                .iter()
+                .any(|i| i.severity == IssueSeverity::Warning && i.message.contains("HF 交换"))
+        };
+        assert!(warns(&spec));
+        spec.ri_approx = RiApprox::RiJCosx;
+        assert!(!warns(&spec));
+        spec.ri_approx = RiApprox::Ri;
+        spec.method = "PBE".into();
+        assert!(!warns(&spec));
     }
 }

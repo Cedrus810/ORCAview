@@ -1812,6 +1812,9 @@ dependencies = [
  "log",
  "orcaview-core",
  "orcaview-render",
+ "orcaview-worker",
+ "serde",
+ "serde_json",
  "wgpu",
 ]
 
@@ -1839,6 +1842,7 @@ dependencies = [
 name = "orcaview-worker"
 version = "0.1.0"
 dependencies = [
+ "log",
  "orcaview-core",
  "serde",
  "serde_json",

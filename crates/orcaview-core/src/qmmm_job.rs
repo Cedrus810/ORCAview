@@ -92,25 +92,40 @@ impl QmmmEmbedding {
             Self::Mechanical => "机械嵌入 (Mechanical)",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum QmmmChargeScheme {
-    Shift,
-    Z2,
-    Z3,
-    Cs,
-}
-
-impl QmmmChargeScheme {
-    pub const ALL: &'static [Self] = &[Self::Shift, Self::Z2, Self::Z3, Self::Cs];
 
     pub fn keyword(self) -> &'static str {
         match self {
-            Self::Shift => "Shift",
+            Self::Electrostatic => "Electrostatic",
+            Self::Mechanical => "Mechanical",
+        }
+    }
+}
+
+/// MM charge alteration at the QM/MM boundary, ORCA `%qmmm ChargeAlteration` (values as in OPI `BlockQmmm`).
+/// ORCA 6.1.1 prints `CS` as "Charge shifting" (its default), `RCD` as "Redistributed charge and dipole".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QmmmChargeScheme {
+    /// Charge shifting, ORCA's default. Projects saved before 2026-12-21 stored it as `Shift`.
+    #[serde(alias = "Shift")]
+    Cs,
+    Rcd,
+    Z0,
+    Z1,
+    Z2,
+    Z3,
+}
+
+impl QmmmChargeScheme {
+    pub const ALL: &'static [Self] = &[Self::Cs, Self::Rcd, Self::Z0, Self::Z1, Self::Z2, Self::Z3];
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Cs => "CS",
+            Self::Rcd => "RCD",
+            Self::Z0 => "Z0",
+            Self::Z1 => "Z1",
             Self::Z2 => "Z2",
             Self::Z3 => "Z3",
-            Self::Cs => "CS",
         }
     }
 }
@@ -165,7 +180,7 @@ impl Default for OrcaQmmmJobSpec {
             qm_basis: "def2-TZVP".into(),
             qm2_method: "HF-3c".into(),
             embedding: QmmmEmbedding::Electrostatic,
-            charge_scheme: QmmmChargeScheme::Shift,
+            charge_scheme: QmmmChargeScheme::Cs,
             index_style: QmmmIndexStyle::CompactRanges,
             total_system_charge: 0,
             total_system_mult: 1,
@@ -192,6 +207,38 @@ pub struct QmmmAtomMapEntry {
     pub res_seq: Option<i32>,
     pub is_qm: bool,
     pub is_active: bool,
+}
+
+/// Everything a multiscale ORCA input consists of, for writers other than `render_orca_input`
+/// (the Python worker builds the same input through OPI).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QmmmInputFields {
+    pub keywords: Vec<String>,
+    pub nprocs: u32,
+    pub maxcore_mb: u32,
+    pub charge: i32,
+    pub multiplicity: u32,
+    pub coord_file: String,
+    pub orcaff_filename: Option<String>,
+    pub qm2_method: Option<String>,
+    /// QM / active atoms are read from the PDB columns; the index lists are ignored then.
+    pub use_pdb_columns: bool,
+    pub qm_indices: Vec<usize>,
+    pub active_indices: Vec<usize>,
+    pub embedding: Option<String>,
+    pub charge_alteration: Option<String>,
+    pub charge_total: Option<i32>,
+    pub mult_total: Option<u32>,
+    pub extra_lines: Vec<String>,
+}
+
+/// Overrides for `OrcaQmmmJobSpec::export_bundle_with`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QmmmBundleOptions<'a> {
+    /// Write this text as the `.inp` instead of the built-in rendering.
+    pub input_text: Option<&'a str>,
+    /// Absolute path of ORCA, used as the default in `run_orca.sh`.
+    pub orca_path: Option<&'a str>,
 }
 
 /// Extracted standalone QM Cluster structure with automatically placed H-link caps.
@@ -422,6 +469,66 @@ impl OrcaQmmmJobSpec {
         issues
     }
 
+    /// Keywords of the simple input line, in order.
+    pub fn simple_keywords(&self) -> Vec<String> {
+        let mut kw: Vec<String> = Vec::new();
+        match self.scheme {
+            QmmmScheme::Qmmm => kw.push("QMMM".into()),
+            QmmmScheme::QmXtb => kw.push("QM/XTB".into()),
+            QmmmScheme::QmQm2 => kw.push("QM/QM2".into()),
+            QmmmScheme::QmCluster => {}
+        }
+        kw.extend(self.task.keyword().split_whitespace().map(str::to_string));
+        kw.push(self.qm_method.trim().to_string());
+        if !self.qm_method_bundles_basis() && !self.qm_basis.trim().is_empty() {
+            kw.push(self.qm_basis.trim().to_string());
+            kw.push("RIJCOSX".into());
+            kw.push("def2/J".into());
+        }
+        if self.tight_scf {
+            kw.push("TightSCF".into());
+        }
+        kw
+    }
+
+    /// The same input as `render_orca_input`, as separate fields. `None` for a QM cluster,
+    /// which is an ordinary calculation without a `%qmmm` block.
+    pub fn input_fields(
+        &self,
+        structure: &Structure,
+        qmmm: &QmmmPartition,
+    ) -> Option<QmmmInputFields> {
+        if self.scheme == QmmmScheme::QmCluster {
+            return None;
+        }
+        let force_field = self.scheme == QmmmScheme::Qmmm;
+        Some(QmmmInputFields {
+            keywords: self.simple_keywords(),
+            nprocs: self.nprocs,
+            maxcore_mb: self.maxcore_mb.max(256),
+            charge: qmmm.qm_charge,
+            multiplicity: qmmm.qm_multiplicity.max(1),
+            coord_file: format!("{}.pdb", self.sanitized_job_name()),
+            orcaff_filename: qmmm.orcaff_path.clone().filter(|_| force_field),
+            qm2_method: (self.scheme == QmmmScheme::QmQm2)
+                .then(|| self.qm2_method.trim().to_string()),
+            use_pdb_columns: self.index_style == QmmmIndexStyle::PdbColumns,
+            qm_indices: qmmm.qm_orca_indices(structure),
+            active_indices: qmmm.active_orca_indices(structure),
+            embedding: force_field.then(|| self.embedding.keyword().to_string()),
+            charge_alteration: force_field.then(|| self.charge_scheme.keyword().to_string()),
+            charge_total: (!force_field).then_some(self.total_system_charge),
+            mult_total: (!force_field).then(|| self.total_system_mult.max(1)),
+            extra_lines: self
+                .extra_qmmm_lines
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect(),
+        })
+    }
+
     /// Render the exact ORCA `.inp` file for this QM/MM or QM Cluster workflow.
     pub fn render_orca_input(&self, structure: &Structure, qmmm: &QmmmPartition) -> String {
         let stem = self.sanitized_job_name();
@@ -440,23 +547,7 @@ impl OrcaQmmmJobSpec {
         }
 
         // 1. Simple input line (`! ...`)
-        let mut kw: Vec<String> = Vec::new();
-        match self.scheme {
-            QmmmScheme::Qmmm => kw.push("QMMM".into()),
-            QmmmScheme::QmXtb => kw.push("QM/XTB".into()),
-            QmmmScheme::QmQm2 => kw.push("QM/QM2".into()),
-            QmmmScheme::QmCluster => {}
-        }
-        kw.push(self.task.keyword().into());
-        kw.push(self.qm_method.trim().to_string());
-        if !self.qm_method_bundles_basis() && !self.qm_basis.trim().is_empty() {
-            kw.push(self.qm_basis.trim().to_string());
-            kw.push("RIJCOSX".into());
-            kw.push("def2/J".into());
-        }
-        if self.tight_scf {
-            kw.push("TightSCF".into());
-        }
+        let kw = self.simple_keywords();
         lines.push(format!("! {}", kw.join(" ")));
         lines.push(String::new());
 
@@ -530,12 +621,8 @@ impl OrcaQmmmJobSpec {
         }
 
         if self.scheme == QmmmScheme::Qmmm {
-            let emb = match self.embedding {
-                QmmmEmbedding::Electrostatic => "Electrostatic",
-                QmmmEmbedding::Mechanical => "Mechanical",
-            };
-            lines.push(format!("  Embedding {emb}"));
-            lines.push(format!("  Charge_Scheme {}", self.charge_scheme.keyword()));
+            lines.push(format!("  Embedding {}", self.embedding.keyword()));
+            lines.push(format!("  ChargeAlteration {}", self.charge_scheme.keyword()));
         }
         if self.scheme != QmmmScheme::Qmmm {
             lines.push(format!("  Charge_Total {}", self.total_system_charge));
@@ -570,6 +657,16 @@ impl OrcaQmmmJobSpec {
         structure: &Structure,
         qmmm: &QmmmPartition,
     ) -> std::io::Result<Vec<PathBuf>> {
+        self.export_bundle_with(parent_dir, structure, qmmm, QmmmBundleOptions::default())
+    }
+
+    pub fn export_bundle_with(
+        &self,
+        parent_dir: &Path,
+        structure: &Structure,
+        qmmm: &QmmmPartition,
+        options: QmmmBundleOptions<'_>,
+    ) -> std::io::Result<Vec<PathBuf>> {
         let stem = self.sanitized_job_name();
         let job_dir = parent_dir.join(&stem);
         std::fs::create_dir_all(&job_dir)?;
@@ -578,7 +675,11 @@ impl OrcaQmmmJobSpec {
 
         // 1. Write `.inp`
         let inp_path = job_dir.join(format!("{stem}.inp"));
-        std::fs::write(&inp_path, self.render_orca_input(structure, qmmm))?;
+        let inp_text = match options.input_text {
+            Some(text) => text.to_string(),
+            None => self.render_orca_input(structure, qmmm),
+        };
+        std::fs::write(&inp_path, inp_text)?;
         written.push(inp_path);
 
         // 2. Write coordinate file (`.pdb` with optional QM/Active PDB columns, or `_cluster.xyz`)
@@ -629,8 +730,9 @@ impl OrcaQmmmJobSpec {
 
         // 4. Write helper launcher script `run_orca.sh`
         let sh_path = job_dir.join("run_orca.sh");
+        let default_orca = options.orca_path.unwrap_or("$(which orca)");
         let sh_content = format!(
-            "#!/usr/bin/env bash\n# Generated by ORCAview ({stem})\n# Note: ORCA parallel jobs require invoking the full path to the `orca` binary.\nORCA_BIN=\"${{ORCA_BIN:-$(which orca)}}\"\n\"$ORCA_BIN\" \"{stem}.inp\" > \"{stem}.out\" 2>&1\n"
+            "#!/usr/bin/env bash\n# Generated by ORCAview ({stem})\n# Note: ORCA parallel jobs require invoking the full path to the `orca` binary.\nORCA_BIN=\"${{ORCA_BIN:-{default_orca}}}\"\n\"$ORCA_BIN\" \"{stem}.inp\" > \"{stem}.out\" 2>&1\n"
         );
         std::fs::write(&sh_path, sh_content)?;
         written.push(sh_path);
@@ -735,5 +837,55 @@ mod tests {
         assert_eq!(cutout.real_qm_count, 4);
         assert_eq!(cutout.link_h_indices, vec![4]);
         assert!((cutout.structure.atoms()[4].position.x - 1.09).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_bundle_uses_given_input_text_and_orca_path() {
+        let s = crate::io::xyz::parse_xyz("2\nH2\nH 0 0 0\nH 0 0 0.74\n").unwrap();
+        let mut part = QmmmPartition::new();
+        part.add_qm(s.atoms()[0].id);
+        let spec = OrcaQmmmJobSpec::default();
+        let fields = spec.input_fields(&s, &part).unwrap();
+        assert_eq!(fields.keywords, ["QMMM", "Opt", "r2SCAN-3c", "TightSCF"]);
+        assert_eq!(fields.qm_indices, [0]);
+
+        let dir = std::env::temp_dir().join(format!("orcaview_bundle_{}", std::process::id()));
+        let options = QmmmBundleOptions {
+            input_text: Some("! from opi\n"),
+            orca_path: Some("/opt/orca/orca"),
+        };
+        spec.export_bundle_with(&dir, &s, &part, options).unwrap();
+        let job = dir.join("protein_qmmm");
+        let inp = std::fs::read_to_string(job.join("protein_qmmm.inp")).unwrap();
+        let script = std::fs::read_to_string(job.join("run_orca.sh")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(inp, "! from opi\n");
+        assert!(script.contains("ORCA_BIN=\"${ORCA_BIN:-/opt/orca/orca}\""), "{script}");
+    }
+
+    /// ORCA 6.1.1 only knows `ChargeAlteration` (Z0/Z1/Z2/Z3/RCD/CS); `Charge_Scheme Shift` aborts the run.
+    #[test]
+    fn test_charge_alteration_keyword_and_legacy_shift() {
+        let legacy: QmmmChargeScheme = serde_json::from_str("\"Shift\"").unwrap();
+        assert_eq!(legacy, QmmmChargeScheme::Cs);
+        assert_eq!(OrcaQmmmJobSpec::default().charge_scheme, QmmmChargeScheme::Cs);
+
+        let mut s = Structure::new("one");
+        let a = s.add_atom(Atom {
+            id: AtomId(0),
+            element: Element::C,
+            position: Vec3::ZERO,
+            name: "C1".into(),
+            residue: None,
+            alt_loc: None,
+            occupancy: 1.0,
+            temp_factor: 0.0,
+            is_hetatm: false,
+        });
+        let mut part = QmmmPartition::new();
+        part.add_qm(a);
+        let inp = OrcaQmmmJobSpec::default().render_orca_input(&s, &part);
+        assert!(inp.contains("  ChargeAlteration CS"), "{inp}");
+        assert!(!inp.contains("Charge_Scheme"), "{inp}");
     }
 }

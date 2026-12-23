@@ -27,6 +27,7 @@ pub fn parse_orca_inp(
 ) -> Result<ParsedOrcaInput, IoError> {
     let mut job = OrcaJobSpec::default();
     job.job_name = title.to_string();
+    job.nprocs = 1; // what ORCA does without `%pal` or a `PALn` keyword
     let mut qmmm = QmmmPartition::new();
     let mut notes = Vec::new();
 
@@ -350,6 +351,11 @@ pub fn parse_orca_inp(
     let mut basis_set = false;
 
     for tok in simple_tokens {
+        let cores = tok.get(..3).filter(|t| t.eq_ignore_ascii_case("PAL"));
+        if let Some(n) = cores.and_then(|_| tok[3..].parse::<u32>().ok()) {
+            job.nprocs = n.max(1);
+            continue;
+        }
         let up = tok.to_ascii_uppercase();
         if up == "SP" {
             job.task = OrcaTaskType::SinglePoint;
@@ -568,6 +574,19 @@ fn parse_brace_indices(line: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_setting_follows_the_file() {
+        let nprocs = |head: &str| {
+            let text = format!("{head}\n* xyz 0 1\nH 0 0 0\nH 0 0 0.74\n*\n");
+            parse_orca_inp(&text, "t", None).unwrap().job
+        };
+        assert_eq!(nprocs("! HF-3c").nprocs, 1);
+        assert_eq!(nprocs("!hf-3c\n%pal\n    nprocs 6\nend").nprocs, 6);
+        let job = nprocs("! HF-3c PAL4");
+        assert_eq!(job.nprocs, 4);
+        assert!(!job.extra_keywords.to_uppercase().contains("PAL4"));
+    }
 
     #[test]
     fn test_roundtrip_orca_inp_preserves_custom_block_and_scan() {

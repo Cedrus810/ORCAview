@@ -1,3 +1,4 @@
+pub mod align;
 pub mod builder;
 pub mod camera;
 pub mod compound;
@@ -6,6 +7,7 @@ pub mod geom_edit;
 pub mod geometry_report;
 pub mod io;
 pub mod isosurface;
+pub mod link_atoms;
 pub mod model;
 pub mod orca_job;
 pub mod project;
@@ -29,7 +31,10 @@ pub use geometry_report::{
 };
 pub use io::cube::CubeData;
 pub use io::orca_inp::ParsedOrcaInput;
-pub use io::orca_out::{OrcaFrame, OrcaResult, ThermochemistrySummary, UvVisPeak, VibrationalMode};
+pub use io::orca_out::{
+    OrbitalLevel, OrbitalLevels, OrcaFrame, OrcaResult, ThermochemistrySummary, UvVisPeak,
+    VibrationalMode,
+};
 pub use isosurface::{extract_isosurface, IsosurfaceMesh};
 pub use model::{
     Atom, AtomId, Bond, BondOrder, BondSource, ResidueKey, SecondaryStructure, Structure,
@@ -49,8 +54,10 @@ pub use qmmm::{
 };
 pub use qmmm_job::{
     format_orca_index_ranges, OrcaQmmmJobSpec, QmClusterCutout, QmmmAtomMapEntry,
-    QmmmChargeScheme, QmmmEmbedding, QmmmIndexStyle, QmmmScheme, QmmmTaskKind,
+    QmmmBundleOptions, QmmmChargeScheme, QmmmEmbedding, QmmmIndexStyle, QmmmInputFields,
+    QmmmScheme, QmmmTaskKind,
 };
 pub use query::{parse_selection_query, SelectionQuery};
-pub use selection::{Measurement, Selection};
+pub use link_atoms::{link_atoms, LinkAtom, OrcaffBondLengths};
+pub use selection::{Measurement, NamedSelection, Selection};
 pub use undo::{EditDelta, UndoStack};
