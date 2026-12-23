@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 
-use orcaview_core::StructureVersion;
+use orcaview_core::{BondOrder, QmmmInputFields, StructureVersion};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,37 +16,99 @@ pub struct BinaryMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanBond {
+    pub a: usize,
+    pub b: usize,
+    pub order: BondOrder,
+    /// Guessed from distances, so `order` carries no chemical information yet.
+    pub inferred: bool,
+    pub a_is_metal: bool,
+}
+
+/// There is no cancel message: the host cancels by closing the worker's stdin, which stops
+/// the worker and every program it started (see `WorkerClient::cancel_all`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
     Ping {
         job_id: JobId,
     },
-    Cancel {
+    /// Locate ORCA / xTB (configured paths first) and report package versions.
+    DetectEnv {
         job_id: JobId,
+        orca_path: Option<String>,
+        xtb_path: Option<String>,
     },
-    /// Generate ORCA `.inp` preview/export via OPI (including `%qmmm` when partition is set).
+    /// Generate a complete multiscale `.inp` via OPI.
     BuildOrcaInput {
         job_id: JobId,
-        structure_version: StructureVersion,
-        method: String,
-        basis: String,
-        charge: i32,
-        multiplicity: u32,
-        qm_indices: Vec<usize>,
-        active_indices: Vec<usize>,
-        orcaff_filename: Option<String>,
+        #[serde(flatten)]
+        fields: QmmmInputFields,
     },
-    /// Read ORCA `.out` or property JSON directory on demand (local or over SSH tunnel).
-    ParseOrcaResult {
+    /// Read atomic charges from the property file next to an ORCA `.out` (through OPI).
+    ReadProperties {
         job_id: JobId,
-        path: String,
+        output_path: String,
+        orca_path: String,
     },
-    /// Optional RDKit / xTB candidate geometry clean (never auto-overwrites if structure changed).
+    /// Compute one orbital from the `.gbw` next to an ORCA `.out`.
+    PlotOrbital {
+        job_id: JobId,
+        output_path: String,
+        orca_path: String,
+        index: usize,
+        beta: bool,
+        resolution: u32,
+    },
+    /// RDKit / xTB candidate geometry clean; coordinates follow as f64 `[n, 3]` in Å.
     CleanGeometry {
         job_id: JobId,
         structure_version: StructureVersion,
-        backend: String, // "rdkit_mmff" | "xtb"
+        backend: String, // "rdkit" (MMFF94, else UFF) | "rdkit_uff" | "xtb"
+        symbols: Vec<String>,
+        bonds: Vec<CleanBond>,
+        charge: i32,
+        multiplicity: u32,
+        /// Atoms that must not move (RDKit only).
+        fixed: Vec<usize>,
+        xtb_path: Option<String>,
     },
+}
+
+/// One kind of atomic charges, with spin populations if there are any.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChargeSet {
+    pub name: String,
+    pub charges: Vec<f64>,
+    pub spins: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    pub path: String,
+    pub version: String,
+    /// Where the path came from, e.g. "PATH" or "设置".
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedTool {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvInfo {
+    pub python_version: String,
+    pub python_executable: String,
+    pub platform: String,
+    pub orca: Option<ToolInfo>,
+    #[serde(default)]
+    pub orca_rejected: Vec<RejectedTool>,
+    pub xtb: Option<ToolInfo>,
+    pub opi_version: Option<String>,
+    pub opi_minimum_orca: Option<String>,
+    pub rdkit_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,22 +119,79 @@ pub enum WorkerResponse {
         python_version: String,
         opi_version: Option<String>,
     },
+    EnvInfo {
+        job_id: JobId,
+        #[serde(flatten)]
+        env: EnvInfo,
+    },
     OrcaInputReady {
         job_id: JobId,
-        structure_version: StructureVersion,
+        /// "opi" or "builtin_fallback" when OPI is not installed.
+        backend: String,
         input_text: String,
     },
-    ResultSummary {
+    GeometryCleaned {
         job_id: JobId,
-        energies_hartree: Vec<f64>,
-        is_complete: bool,
-        missing_items: Vec<String>,
-        binary_coords: Option<BinaryMeta>,
+        structure_version: StructureVersion,
+        method: String,
+        energy_before: Option<f64>,
+        energy_after: Option<f64>,
+        energy_unit: String,
+        converged: bool,
+        binary_coords: BinaryMeta,
+    },
+    PropertiesRead {
+        job_id: JobId,
+        charge_sets: Vec<ChargeSet>,
+    },
+    /// The binary part is the text of the cube file.
+    OrbitalPlotted {
+        job_id: JobId,
     },
     Error {
         job_id: JobId,
         message: String,
     },
+}
+
+impl WorkerResponse {
+    pub fn job_id(&self) -> JobId {
+        match self {
+            Self::Pong { job_id, .. }
+            | Self::EnvInfo { job_id, .. }
+            | Self::OrcaInputReady { job_id, .. }
+            | Self::GeometryCleaned { job_id, .. }
+            | Self::PropertiesRead { job_id, .. }
+            | Self::OrbitalPlotted { job_id }
+            | Self::Error { job_id, .. } => *job_id,
+        }
+    }
+}
+
+/// Coordinates as the little-endian f64 triples used on the wire.
+pub fn encode_coords(coords: impl IntoIterator<Item = [f64; 3]>) -> Vec<u8> {
+    coords
+        .into_iter()
+        .flatten()
+        .flat_map(f64::to_le_bytes)
+        .collect()
+}
+
+/// Inverse of `encode_coords`; `None` when the payload does not match `meta`.
+pub fn decode_coords(meta: &BinaryMeta, bytes: &[u8]) -> Option<Vec<[f64; 3]>> {
+    let &[n, 3] = meta.shape.as_slice() else {
+        return None;
+    };
+    if meta.dtype != "f64" || bytes.len() != n * 24 {
+        return None;
+    }
+    let value = |chunk: &[u8]| f64::from_le_bytes(chunk.try_into().unwrap());
+    Some(
+        bytes
+            .chunks_exact(24)
+            .map(|row| [value(&row[..8]), value(&row[8..16]), value(&row[16..])])
+            .collect(),
+    )
 }
 
 #[derive(Debug, Error)]
@@ -81,6 +200,11 @@ pub enum WorkerError {
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("无法启动 Python（{python}）: {source}")]
+    Launch {
+        python: String,
+        source: std::io::Error,
+    },
 }
 
 /// Wire framing over stdio:

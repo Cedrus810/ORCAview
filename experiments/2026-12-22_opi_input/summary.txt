@@ -1,0 +1,4 @@
+qmmm                     OK             ORCA TERMINATED NORMALLY       
+qmmm_pdbcols             OK             ORCA TERMINATED NORMALLY       
+qmqm2                    OK             ORCA TERMINATED NORMALLY       
+qmxtb                    OK             ORCA TERMINATED NORMALLY       

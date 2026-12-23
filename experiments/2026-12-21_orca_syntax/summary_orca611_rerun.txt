@@ -1,0 +1,4 @@
+jobsetup_qmmm_sp         OK             ORCA TERMINATED NORMALLY       
+qmmm_bundle_sp_b3lyp     OK             ORCA TERMINATED NORMALLY       
+qmqm2_bundle             RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+qmxtb_bundle             RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    

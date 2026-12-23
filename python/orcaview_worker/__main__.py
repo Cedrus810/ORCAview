@@ -5,88 +5,22 @@ All diagnostics MUST go to stderr so stdout stays strictly framed.
 
 from __future__ import annotations
 
-import importlib
+import os
 import platform
-import shutil
+import queue
 import sys
-from typing import Any
+import threading
+from typing import Any, BinaryIO
 
+from .clean import clean_geometry
+from .environment import detect_environment, detect_pkg_version
+from .orca_input import build_orca_input_text
 from .protocol import read_frame, write_frame
+from .results import plot_orbital, read_properties
+from .runtime import abort_running_work
 
 
-def _detect_pkg_version(module_name: str) -> str | None:
-    try:
-        mod = importlib.import_module(module_name)
-        return str(getattr(mod, "__version__", "installed"))
-    except Exception:
-        return None
-
-
-def _detect_environment() -> dict[str, Any]:
-    orca_path = shutil.which("orca")
-    xtb_path = shutil.which("xtb")
-    opi_ver = _detect_pkg_version("opi")
-    rdkit_ver = _detect_pkg_version("rdkit")
-    return {
-        "python_version": platform.python_version(),
-        "platform": platform.platform(),
-        "orca_path": orca_path,
-        "xtb_path": xtb_path,
-        "opi_version": opi_ver,
-        "rdkit_version": rdkit_ver,
-        "capabilities": {
-            "opi_input": opi_ver is not None,
-            "local_orca": orca_path is not None,
-            "rdkit_clean": rdkit_ver is not None,
-            "xtb_clean": xtb_path is not None,
-        },
-    }
-
-
-def _build_orca_input_text(req: dict[str, Any]) -> tuple[str, str]:
-    """Build ORCA `.inp` via OPI when installed, otherwise fall back to deterministic template."""
-    method = str(req.get("method", "r2SCAN-3c")).strip()
-    basis = str(req.get("basis", "")).strip()
-    charge = int(req.get("charge", 0))
-    mult = int(req.get("multiplicity", 1))
-    qm_indices = req.get("qm_indices", [])
-    active_indices = req.get("active_indices", [])
-    orcaff = req.get("orcaff_filename")
-
-    # Prefer OPI BlockQmmm if OPI is installed in the worker environment.
-    try:
-        from opi.input.blocks.block_qmmm import BlockQmmm  # type: ignore
-
-        if qm_indices:
-            blk = BlockQmmm(
-                qmatoms=list(qm_indices),
-                activeatoms=list(active_indices) if active_indices else None,
-                orcafffilename=orcaff,
-            )
-            qmmm_text = str(blk).strip()
-            lines = [f"! QMMM {method} {basis}".strip(), qmmm_text, f"* xyz {charge} {mult}", "  # coordinates", "*"]
-            return "\n".join(lines) + "\n", "opi"
-    except Exception:
-        pass
-
-    lines = [f"! {method} {basis}".strip()]
-    if qm_indices:
-        qm_str = " ".join(str(i) for i in qm_indices)
-        act_str = " ".join(str(i) for i in active_indices)
-        lines.append("%qmmm")
-        if orcaff:
-            lines.append(f'  ORCAFFFilename "{orcaff}"')
-        lines.append(f"  QMAtoms {{{qm_str}}} end")
-        if active_indices:
-            lines.append(f"  ActiveAtoms {{{act_str}}} end")
-        lines.append("end")
-    lines.append(f"* xyz {charge} {mult}")
-    lines.append("  # coordinates inserted by host/OPI")
-    lines.append("*")
-    return "\n".join(lines) + "\n", "builtin_fallback"
-
-
-def handle_request(req: dict[str, Any], _binary: bytes) -> tuple[dict[str, Any], bytes]:
+def handle_request(req: dict[str, Any], binary: bytes) -> tuple[dict[str, Any], bytes]:
     op = req.get("op")
     job_id = req.get("job_id", 0)
 
@@ -95,11 +29,11 @@ def handle_request(req: dict[str, Any], _binary: bytes) -> tuple[dict[str, Any],
             "status": "pong",
             "job_id": job_id,
             "python_version": platform.python_version(),
-            "opi_version": _detect_pkg_version("opi"),
+            "opi_version": detect_pkg_version("opi"),
         }, b""
 
     if op == "detect_env":
-        env = _detect_environment()
+        env = detect_environment(req.get("orca_path"), req.get("xtb_path"))
         return {
             "status": "env_info",
             "job_id": job_id,
@@ -107,14 +41,32 @@ def handle_request(req: dict[str, Any], _binary: bytes) -> tuple[dict[str, Any],
         }, b""
 
     if op == "build_orca_input":
-        input_text, backend = _build_orca_input_text(req)
+        input_text, backend = build_orca_input_text(req)
         return {
             "status": "orca_input_ready",
             "job_id": job_id,
-            "structure_version": req.get("structure_version", 0),
             "backend": backend,
             "input_text": input_text,
         }, b""
+
+    if op == "clean_geometry":
+        result, payload = clean_geometry(req, binary)
+        return {
+            "status": "geometry_cleaned",
+            "job_id": job_id,
+            "structure_version": req.get("structure_version", 0),
+            **result,
+        }, payload
+
+    if op == "read_properties":
+        return {
+            "status": "properties_read",
+            "job_id": job_id,
+            **read_properties(req["output_path"], req["orca_path"]),
+        }, b""
+
+    if op == "plot_orbital":
+        return {"status": "orbital_plotted", "job_id": job_id}, plot_orbital(req)
 
     return {
         "status": "error",
@@ -123,24 +75,42 @@ def handle_request(req: dict[str, Any], _binary: bytes) -> tuple[dict[str, Any],
     }, b""
 
 
+def _claim_stdout() -> BinaryIO:
+    """Keep the real stdout for frames; anything libraries print goes to stderr instead."""
+    sys.stdout.flush()
+    frames = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    return frames
+
+
+def _read_requests(inbox: queue.Queue) -> None:
+    """Runs on its own thread so a closed stdin (host gone or job cancelled) stops running work."""
+    try:
+        while (frame := read_frame()) is not None:
+            inbox.put(frame)
+    except Exception as exc:
+        print(f"[orcaview_worker] bad frame: {exc}", file=sys.stderr, flush=True)
+    abort_running_work()
+    os._exit(0)
+
+
 def main() -> int:
+    frames = _claim_stdout()
+    inbox: queue.Queue = queue.Queue()
+    threading.Thread(target=_read_requests, args=(inbox,), daemon=True).start()
     print("[orcaview_worker] started", file=sys.stderr, flush=True)
     while True:
-        frame = read_frame()
-        if frame is None:
-            break
-        req, binary = frame
+        req, binary = inbox.get()
         try:
             resp, resp_bin = handle_request(req, binary)
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:
             resp = {
                 "status": "error",
                 "job_id": req.get("job_id", 0),
-                "message": str(exc),
+                "message": str(exc) or type(exc).__name__,
             }
             resp_bin = b""
-        write_frame(resp, resp_bin)
-    return 0
+        write_frame(resp, resp_bin, stream=frames)
 
 
 if __name__ == "__main__":

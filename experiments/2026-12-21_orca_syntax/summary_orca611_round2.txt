@@ -1,0 +1,36 @@
+b3lyp_auto_ri            RUNNING@limit  END OF INPUT                   
+b3lyp_basis_override     OK             ORCA TERMINATED NORMALLY       
+b3lyp_cpcm               RUNNING@limit  END OF INPUT                   
+b3lyp_d4_grid3_uks       RUNNING@limit  END OF INPUT                   
+b3lyp_nori               RUNNING@limit  END OF INPUT                   
+b3lyp_ri                 ERROR          no output                      Error: RI is on but the HF exchange must be handled somehow
+b3lyp_rijcosx            RUNNING@limit  END OF INPUT                   
+b3lyp_rijk               RUNNING@limit  END OF INPUT                   
+b3lyp_smd                RUNNING@limit  END OF INPUT                   
+cluster_bundle           RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+compound                 RUNNING@limit  END OF INPUT                   
+dlpno                    ERROR          END OF INPUT                   ORCA finished by error termination in Startup
+freq                     RUNNING@limit  END OF INPUT                   
+goat                     RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+goat_explore             RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+irc                      RUNNING@limit  END OF INPUT                   
+jobsetup_qmmm_opt        ERROR          GEOMETRY OPTIMIZATION CYCLE    ORCA finished by error termination in Startup
+jobsetup_qmmm_sp         ERROR          END OF INPUT                   ORCA finished by error termination in Startup
+neb_plain                ERROR          END OF INPUT                   ORCA finished by error termination in Startup
+nebts                    ERROR          END OF INPUT                   ORCA finished by error termination in Startup
+numfreq                  RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+opt                      RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+opt_constraints          RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+optfreq                  RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+optts                    RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+pbe_auto_ri              RUNNING@limit  END OF INPUT                   
+qmmm_bundle              ERROR          GEOMETRY OPTIMIZATION CYCLE    ORCA finished by error termination in Startup
+qmmm_bundle_pdbcols      ERROR          GEOMETRY OPTIMIZATION CYCLE    ORCA finished by error termination in Startup
+qmmm_bundle_sp_b3lyp     ERROR          END OF INPUT                   ORCA finished by error termination in Startup
+qmqm2_bundle             ERROR          no output                      Error MAINFCTS/ORCA_MM: System call qmqm2_bundle_S_Link.mminp.tmp returned error. | Error: SetupQMMM: PrepMM for QM system failed
+qmxtb_bundle             ERROR          no output                      Error MAINFCTS/ORCA_MM: System call qmxtb_bundle_S_Link.mminp.tmp returned error. | Error: SetupQMMM: PrepMM for QM system failed
+scan_dihedral            RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
+sp                       RUNNING@limit  END OF INPUT                   
+tddft                    RUNNING@limit  END OF INPUT                   
+xtb2_opt                 OK             ORCA TERMINATED NORMALLY       
+xyzfile                  RUNNING@limit  GEOMETRY OPTIMIZATION CYCLE    
