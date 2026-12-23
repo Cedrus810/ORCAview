@@ -2,11 +2,12 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use orcaview_core::{
-    IssueSeverity, OrcaJobSpec, QmmmChargeScheme, QmmmEmbedding, QmmmIndexStyle, QmmmScheme,
+    IssueSeverity, OrcaJobSpec, QmmmBundleOptions, QmmmChargeScheme, QmmmEmbedding, QmmmIndexStyle, QmmmScheme,
     QmmmTaskKind,
 };
 
 use crate::app::OrcaViewApp;
+use crate::worker_ui::OpiInput;
 
 impl OrcaViewApp {
     pub fn draw_qmmm_job_generator_panel(&mut self, ctx: &egui::Context) {
@@ -208,7 +209,7 @@ impl OrcaViewApp {
                                         );
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label("边界电荷处理 (Charge_Scheme)");
+                                        ui.label("边界电荷处理 (ChargeAlteration)");
                                         egui::ComboBox::from_id_salt("qmmm_charge_scheme")
                                             .selected_text(self.qmmm_job.charge_scheme.keyword())
                                             .width(90.0)
@@ -273,9 +274,38 @@ impl OrcaViewApp {
 
                     // Right column: live validation + preview + bundle export
                     let issues = self.qmmm_job.validate(&self.structure, &self.qmmm);
-                    let preview_text = self
-                        .qmmm_job
-                        .render_orca_input(&self.structure, &self.qmmm);
+                    self.worker.ensure_env(ctx);
+                    let fields = self.qmmm_job.input_fields(&self.structure, &self.qmmm);
+                    cols[1].horizontal(|ui| {
+                        ui.label("输入由");
+                        ui.radio_value(&mut self.worker.use_opi_input, false, "内置生成器");
+                        ui.add_enabled_ui(fields.is_some(), |ui| {
+                            ui.radio_value(&mut self.worker.use_opi_input, true, "OPI")
+                                .on_disabled_hover_text("QM Cluster 没有 %qmmm 块，使用内置生成器");
+                        });
+                    });
+                    // Preview, copy and export below all use this one text.
+                    let opi = match fields {
+                        Some(fields) if self.worker.use_opi_input => {
+                            Some(self.worker.opi_input(ctx, fields))
+                        }
+                        _ => None,
+                    };
+                    let waiting = matches!(opi, Some(OpiInput::Waiting));
+                    let preview_text = match opi {
+                        Some(OpiInput::Ready(text)) => text,
+                        Some(OpiInput::Waiting) => "# 正在通过 OPI 生成…".into(),
+                        other => {
+                            if let Some(OpiInput::Failed(err)) = other {
+                                cols[1].colored_label(
+                                    egui::Color32::from_rgb(245, 200, 70),
+                                    format!("⚠ OPI 不可用，已改用内置生成器：{err}"),
+                                );
+                            }
+                            self.qmmm_job.render_orca_input(&self.structure, &self.qmmm)
+                        }
+                    };
+                    let export_text = preview_text.clone();
 
                     cols[1].horizontal(|ui| {
                         ui.label(egui::RichText::new("实时 ORCA QM/MM .inp 预览").strong());
@@ -334,14 +364,22 @@ impl OrcaViewApp {
                         );
                         let has_err = issues.iter().any(|i| i.severity == IssueSeverity::Error);
                         if ui
-                            .add_enabled(!has_err, egui::Button::new("📦 打包导出 QM/MM 目录"))
+                            .add_enabled(
+                                !has_err && !waiting,
+                                egui::Button::new("📦 打包导出 QM/MM 目录"),
+                            )
                             .clicked()
                         {
                             let parent = PathBuf::from(self.job_export_dir.trim());
-                            match self.qmmm_job.export_qmmm_bundle(
+                            let options = QmmmBundleOptions {
+                                input_text: Some(&export_text),
+                                orca_path: self.worker.orca_path(),
+                            };
+                            match self.qmmm_job.export_bundle_with(
                                 &parent,
                                 &self.structure,
                                 &self.qmmm,
+                                options,
                             ) {
                                 Ok(files) => {
                                     let stem = self.qmmm_job.sanitized_job_name();

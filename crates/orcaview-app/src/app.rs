@@ -7,7 +7,7 @@ use glam::{Vec2, Vec3};
 use orcaview_core::{
     camera::pick_atom_with, hill_formula, io, parse_selection_query, AtomId, BondOrder,
     CompoundWorkflow, EditDelta, Element, FragmentPreset, GeomEditKind, GeomEditSession,
-    Measurement, OrcaJobSpec, OrcaQmmmJobSpec, QmmmPartition, Selection, SelectionQuery, Structure,
+    Measurement, NamedSelection, OrcaJobSpec, OrcaQmmmJobSpec, QmmmPartition, Selection, SelectionQuery, Structure,
     TrackballCamera, UndoStack,
 };
 use orcaview_render::{
@@ -16,6 +16,7 @@ use orcaview_render::{
     RibbonVertex, SceneGpuResources,
 };
 
+use crate::builder_ui::periodic_table;
 use crate::file_io::{resolve_input_path, FileIoState, PendingFileAction};
 use crate::file_picker::PendingPicker;
 use crate::geometry_ui::GeometryInspectorState;
@@ -24,7 +25,9 @@ use crate::job_setup::JobSetupTab;
 use crate::protein_ui::ProteinViewState;
 use crate::render_export::{PendingPngExport, RenderExportSettings};
 use crate::results::{ResultsTab, ResultsViewState};
+use crate::selection_ui::{LinkPreview, SelectionPanelState};
 use crate::surface_ui::SurfaceViewState;
+use crate::worker_ui::{CleanState, WorkerHost};
 
 struct ViewportRenderCallback {
     width: u32,
@@ -189,6 +192,11 @@ pub struct OrcaViewApp {
     pub orcaff_input_buf: String,
     pub orcaff_check_status: Option<String>,
     pub show_diagnostics: bool,
+    pub worker: WorkerHost,
+    pub clean: CleanState,
+    pub named_selections: Vec<NamedSelection>,
+    pub selection_panel: SelectionPanelState,
+    pub link_preview: LinkPreview,
     pub gpu_info: GpuDiagnosticsInfo,
     pub last_frame_ms: f32,
     pub status_hint: String,
@@ -238,7 +246,8 @@ impl OrcaViewApp {
                 if lower.ends_with(".out") {
                     match io::orca_out::parse_orca_out(&content, &path) {
                         Ok(res) => {
-                            let state = ResultsViewState::from_result(res);
+                            let mut state = ResultsViewState::from_result(res);
+                            state.source_path = Some(path.clone());
                             if let Some(frame) = state.result.frames.get(state.current_frame) {
                                 structure = frame.structure.clone();
                             }
@@ -361,6 +370,11 @@ impl OrcaViewApp {
             orcaff_input_buf: String::new(),
             orcaff_check_status: None,
             show_diagnostics: false,
+            worker: WorkerHost::default(),
+            clean: CleanState::default(),
+            named_selections: Vec::new(),
+            selection_panel: SelectionPanelState::default(),
+            link_preview: LinkPreview::default(),
             gpu_info: GpuDiagnosticsInfo::default(),
             last_frame_ms: 0.0,
             status_hint,
@@ -570,6 +584,11 @@ impl OrcaViewApp {
                         self.instances_dirty = true;
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui.button("命名选择集...").clicked() {
+                        self.selection_panel.show = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("View", |ui| {
                     if ui.button("Center & Fit").clicked() {
@@ -641,6 +660,13 @@ impl OrcaViewApp {
                         }
                         ui.close_menu();
                     }
+                    if ui.button("分子轨道...").clicked() {
+                        self.show_results_panel = true;
+                        if let Some(r) = self.orca_results.as_mut() {
+                            r.tab = ResultsTab::Orbitals;
+                        }
+                        ui.close_menu();
+                    }
                     if ui.button("Orbitals / Surfaces (.cube)...").clicked() {
                         self.show_surface_panel = true;
                         ui.close_menu();
@@ -651,7 +677,10 @@ impl OrcaViewApp {
                         self.show_geometry_panel = true;
                         ui.close_menu();
                     }
-                    let _ = ui.button("Clean Geometry");
+                    if ui.button("Clean Geometry...").clicked() {
+                        self.clean.show = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("Diagnostics...").clicked() {
@@ -934,6 +963,7 @@ impl OrcaViewApp {
                                 close_menu = true;
                             }
                             ui.menu_button("换元素", |ui| {
+                                let mut picked = None;
                                 for el in [
                                     Element::H,
                                     Element::C,
@@ -945,18 +975,24 @@ impl OrcaViewApp {
                                     Element::CL,
                                 ] {
                                     if ui.button(el.symbol()).clicked() {
-                                        if let Some(a) = self.structure.atom_mut(atom_id) {
-                                            a.element = el;
-                                            self.structure.bump_version();
-                                            self.undo.push(EditDelta::ChangeElement {
-                                                id: atom_id,
-                                                before: atom_el,
-                                                after: el,
-                                            });
-                                            self.instances_dirty = true;
-                                        }
-                                        close_menu = true;
+                                        picked = Some(el);
                                     }
+                                }
+                                ui.menu_button("周期表…", |ui| {
+                                    picked = periodic_table(ui).or(picked);
+                                });
+                                if let Some(el) = picked {
+                                    if let Some(a) = self.structure.atom_mut(atom_id) {
+                                        a.element = el;
+                                        self.structure.bump_version();
+                                        self.undo.push(EditDelta::ChangeElement {
+                                            id: atom_id,
+                                            before: atom_el,
+                                            after: el,
+                                        });
+                                        self.instances_dirty = true;
+                                    }
+                                    close_menu = true;
                                 }
                             });
                             if ui.button("加入 QM 区").clicked() {
@@ -1228,6 +1264,9 @@ impl OrcaViewApp {
                                 self.status_hint = format!("表达式错误: {err}");
                             }
                         }
+                    }
+                    if ui.button("选择集…").clicked() {
+                        self.selection_panel.show = true;
                     }
                 });
 
@@ -1510,6 +1549,11 @@ impl OrcaViewApp {
                 if boundaries.is_empty() {
                     ui.small("当前无跨区共价键。");
                 } else {
+                    let links = self.preview_link_atoms();
+                    ui.checkbox(&mut self.link_preview.show, "在画布显示连接氢（由 ORCA 生成，不写入输入）");
+                    if links.iter().any(|link| !link.exact) {
+                        ui.small("“约”表示没有读到力场键长，位置为估计值，通常差 0.02 Å 以内。");
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("qmmm_boundary_scroll")
                         .max_height(110.0)
@@ -1531,6 +1575,16 @@ impl OrcaViewApp {
                                     bond.order,
                                     BondOrder::Double | BondOrder::Triple | BondOrder::Aromatic
                                 );
+                                if let Some(link) = links
+                                    .iter()
+                                    .find(|l| l.qm_atom == bond.qm_atom && l.mm_atom == bond.mm_atom)
+                                {
+                                    ui.small(format!(
+                                        "连接氢距 {q_name} {}{:.3} Å",
+                                        if link.exact { "" } else { "约 " },
+                                        link.distance
+                                    ));
+                                }
                                 ui.horizontal(|ui| {
                                     let text = format!(
                                         "QM {q_name}#{q_idx} — MM {m_name}#{m_idx} ({:?})",
@@ -1651,6 +1705,8 @@ impl OrcaViewApp {
                     "QM/MM: QM_Act={} QM_Fix={} MM_Act={} MM_Fix={}",
                     rc.qm_active, rc.qm_fixed, rc.mm_active, rc.mm_fixed
                 ));
+                ui.separator();
+                self.draw_tool_diagnostics(ui);
             });
         self.show_diagnostics = open;
     }
@@ -1929,6 +1985,9 @@ impl OrcaViewApp {
                 // Draw non-covalent H-bond / metal coordination lines and partial charge labels.
                 self.draw_noncovalent_overlays(ui, rect);
                 self.draw_charge_overlays(ui, rect);
+                self.draw_clean_overlay(ui, rect);
+                self.draw_link_atom_overlay(ui, rect);
+                self.draw_dipole_overlay(ui, rect);
 
                 // Draw ordered selection badges (1..N) over selected atoms.
                 for (idx, &atom_id) in self.selection.ordered().iter().enumerate() {
@@ -1959,6 +2018,7 @@ impl eframe::App for OrcaViewApp {
         self.last_frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
         self.handle_shortcuts(ctx);
         self.tick_vibration_animation(ctx);
+        self.poll_worker();
 
         // Poll completion of any GPU offscreen PNG export queued on the previous frame.
         if let Ok(mut slot) = self.export_result_slot.lock() {
@@ -1997,6 +2057,8 @@ impl eframe::App for OrcaViewApp {
         self.draw_render_export_panel(ctx);
         self.draw_geom_edit_panel(ctx);
         self.draw_file_dialogs(ctx);
+        self.draw_clean_panel(ctx);
+        self.draw_selection_panel(ctx);
         self.draw_diagnostics_panel(ctx);
         self.draw_context_menu(ctx);
     }

@@ -6,11 +6,15 @@ mod file_picker;
 mod geometry_ui;
 mod input;
 mod job_setup;
+mod orbital_ui;
 mod protein_ui;
 mod qmmm_job_ui;
 mod render_export;
 mod results;
+mod selection_ui;
+mod settings;
 mod surface_ui;
+mod worker_ui;
 
 use app::{GpuDiagnosticsInfo, OrcaViewApp};
 use orcaview_render::SceneGpuResources;
@@ -85,7 +89,11 @@ fn main() -> eframe::Result<()> {
                     .callback_resources
                     .insert(gpu);
             }
-            let mut app = OrcaViewApp::new(initial_path);
+            // Same route as File > Open, so projects and .inp files work here as well.
+            let mut app = OrcaViewApp::new(None);
+            if let Some(path) = initial_path {
+                app.open_path_in_place(&path, Vec::new());
+            }
             app.gpu_info = gpu_info;
             Ok(Box::new(app))
         }),

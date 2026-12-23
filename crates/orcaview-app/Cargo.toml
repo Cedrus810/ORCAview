@@ -12,4 +12,7 @@ glam.workspace = true
 log.workspace = true
 orcaview-core = { path = "../orcaview-core" }
 orcaview-render = { path = "../orcaview-render" }
+orcaview-worker = { path = "../orcaview-worker" }
+serde.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true

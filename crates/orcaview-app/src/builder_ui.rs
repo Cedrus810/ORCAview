@@ -8,6 +8,45 @@ use orcaview_core::{
 
 use crate::app::OrcaViewApp;
 
+/// Clickable periodic table; returns the element picked in this frame.
+pub fn periodic_table(ui: &mut egui::Ui) -> Option<Element> {
+    const CELL: egui::Vec2 = egui::vec2(28.0, 24.0);
+    let mut cells = [[None; 18]; 9];
+    for el in Element::all() {
+        let (row, col) = el.table_position();
+        cells[row][col] = Some(el);
+    }
+    let mut picked = None;
+    egui::Grid::new("periodic_table")
+        .spacing([2.0, 2.0])
+        .min_col_width(CELL.x)
+        .show(ui, |ui| {
+            for row in cells {
+                for cell in row {
+                    let Some(el) = cell else {
+                        ui.label("");
+                        continue;
+                    };
+                    let [r, g, b] = el.cpk_color();
+                    let fill = egui::Color32::from_rgb(
+                        (r * 255.0) as u8,
+                        (g * 255.0) as u8,
+                        (b * 255.0) as u8,
+                    );
+                    let dark = 0.299 * r + 0.587 * g + 0.114 * b < 0.5;
+                    let ink = if dark { egui::Color32::WHITE } else { egui::Color32::BLACK };
+                    let text = egui::RichText::new(el.symbol()).color(ink);
+                    let button = egui::Button::new(text).fill(fill).min_size(CELL);
+                    if ui.add(button).on_hover_text(format!("Z = {}", el.0)).clicked() {
+                        picked = Some(el);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    picked
+}
+
 impl OrcaViewApp {
     /// Delete the given atoms with full Undo/Redo support.
     pub fn delete_atoms_undoable(&mut self, ids: &[AtomId]) {
@@ -173,6 +212,12 @@ impl OrcaViewApp {
                             self.add_element_undoable(el);
                         }
                     }
+                    ui.menu_button("周期表…", |ui| {
+                        if let Some(el) = periodic_table(ui) {
+                            self.add_element_undoable(el);
+                            ui.close_menu();
+                        }
+                    });
                 });
 
                 ui.separator();

@@ -96,12 +96,18 @@ impl OrcaViewApp {
         }
     }
 
+    /// Swap in the state of another file; the Python worker and its settings stay.
+    fn replace_session(&mut self, mut next: Self) {
+        next.worker = std::mem::take(&mut self.worker);
+        *self = next;
+    }
+
     pub fn execute_file_action(&mut self, action: PendingFileAction) {
         let recent = self.file_io.recent_files.clone();
         let gpu_info = self.gpu_info.clone();
         match action {
             PendingFileAction::NewBlank => {
-                *self = Self::new(None);
+                self.replace_session(Self::new(None));
                 self.gpu_info = gpu_info;
                 self.file_io.recent_files = recent;
                 self.show_builder_panel = true;
@@ -148,10 +154,12 @@ impl OrcaViewApp {
                         .unwrap_or("orca_job");
                     match io::orca_inp::parse_orca_inp(&content, stem, p.parent()) {
                         Ok(parsed) => {
-                            *self = Self::new(None);
+                            self.replace_session(Self::new(None));
                             self.structure = parsed.structure;
                             self.orca_job = parsed.job;
                             self.qmmm = parsed.qmmm;
+                            self.orcaff_input_buf =
+                                self.qmmm.orcaff_path.clone().unwrap_or_default();
                             self.camera.frame_structure(&self.structure);
                             self.display = orcaview_render::default_display_for(&self.structure);
                             self.file_io.current_path = Some(path.to_string());
@@ -191,7 +199,7 @@ impl OrcaViewApp {
         next.file_io.current_path = Some(path.to_string());
         next.file_io.saved_version = next.structure.version;
         next.file_io.save_path_input = path.to_string();
-        *self = next;
+        self.replace_session(next);
     }
 
     fn apply_project_file(&mut self, proj: ProjectFile, path: &str) {
@@ -199,6 +207,7 @@ impl OrcaViewApp {
         self.camera = proj.camera.into_camera();
         self.selection = proj.selection;
         self.qmmm = proj.qmmm;
+        self.orcaff_input_buf = self.qmmm.orcaff_path.clone().unwrap_or_default();
         self.orca_job = proj.orca_job;
         self.geometry_inspector.pinned = proj.pinned_measurements;
         self.display.preset = match proj.display_preset.as_str() {
@@ -218,6 +227,7 @@ impl OrcaViewApp {
         self.display.show_hydrogen = proj.show_hydrogen;
         self.display.show_ions = proj.show_ions;
         self.display.hidden = proj.hidden_atoms.iter().copied().collect();
+        self.named_selections = proj.named_selections;
         self.file_io.current_path = Some(path.to_string());
         self.file_io.saved_version = self.structure.version;
         self.file_io.save_path_input = path.to_string();
@@ -373,6 +383,7 @@ impl OrcaViewApp {
                     ids.sort();
                     ids
                 },
+                named_selections: self.named_selections.clone(),
             };
             proj.save_to_path(&path)
         } else if lower.ends_with(".pdb") {

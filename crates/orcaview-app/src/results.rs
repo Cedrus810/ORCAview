@@ -1,8 +1,10 @@
 use eframe::egui;
 use glam::Vec3;
 use orcaview_core::OrcaResult;
+use orcaview_worker::{ChargeSet, JobId};
 
 use crate::app::OrcaViewApp;
+use crate::orbital_ui::{draw_orbital_tab, OrbitalKey, OrbitalView};
 
 const HARTREE_TO_KCAL: f64 = 627.5094740631;
 
@@ -10,7 +12,18 @@ const HARTREE_TO_KCAL: f64 = 627.5094740631;
 pub enum ResultsTab {
     Trajectory,
     Frequencies,
+    Orbitals,
     Properties,
+}
+
+/// Data from the property file next to the `.out`.
+#[derive(Debug, Clone, Default)]
+pub enum PropertyFile {
+    #[default]
+    NotRead,
+    Reading(JobId),
+    Read,
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +37,15 @@ pub struct ResultsViewState {
     pub vib_amplitude: f32,
     pub vib_speed: f32,
     pub show_charge_labels: bool,
+    pub show_dipole: bool,
+    /// The `.out` this came from; its folder may hold orbitals and the property file.
+    pub source_path: Option<String>,
+    /// Mulliken and Löwdin from the `.out`, then whatever the property file adds.
+    pub charge_sets: Vec<ChargeSet>,
+    pub charge_set: usize,
+    pub show_spin: bool,
+    pub property_file: PropertyFile,
+    pub orbitals: OrbitalView,
     /// Cached equilibrium coordinates of the active frame before applying vibrational displacement.
     pub equilibrium_positions: Vec<Vec3>,
 }
@@ -41,6 +63,18 @@ impl ResultsViewState {
         } else {
             ResultsTab::Trajectory
         };
+        let charge_sets = [
+            ("Mulliken", &result.mulliken_charges, &result.mulliken_spins),
+            ("Löwdin", &result.loewdin_charges, &result.loewdin_spins),
+        ]
+        .into_iter()
+        .filter(|(_, charges, _)| !charges.is_empty())
+        .map(|(name, charges, spins)| ChargeSet {
+            name: name.into(),
+            charges: charges.clone(),
+            spins: spins.clone(),
+        })
+        .collect();
         Self {
             result,
             tab,
@@ -51,7 +85,23 @@ impl ResultsViewState {
             vib_amplitude: 0.45,
             vib_speed: 4.5,
             show_charge_labels: false,
+            show_dipole: false,
+            source_path: None,
+            charge_sets,
+            charge_set: 0,
+            show_spin: false,
+            property_file: PropertyFile::NotRead,
+            orbitals: OrbitalView::default(),
             equilibrium_positions,
+        }
+    }
+
+    /// Selected values per atom: charges, or spin populations if those are shown.
+    fn atom_values(&self) -> &[f64] {
+        match self.charge_sets.get(self.charge_set) {
+            Some(set) if self.show_spin && !set.spins.is_empty() => &set.spins,
+            Some(set) => &set.charges,
+            None => &[],
         }
     }
 }
@@ -65,6 +115,12 @@ impl OrcaViewApp {
             return;
         }
         res_state.playing_vibration = false;
+        if frame_idx + 1 != res_state.result.frames.len() {
+            self.hide_orbital();
+        }
+        let Some(res_state) = self.orca_results.as_mut() else {
+            return;
+        };
         res_state.current_frame = frame_idx;
         let frame = &res_state.result.frames[frame_idx];
         self.structure = frame.structure.clone();
@@ -144,6 +200,10 @@ impl OrcaViewApp {
         let mut stop_vib_requested = false;
         let mut start_vib_mode: Option<usize> = None;
         let mut detach_editable = false;
+        let mut orbital_wanted: Option<OrbitalKey> = None;
+        self.worker.ensure_env(ctx);
+        let cannot_plot = self.why_no_orbitals();
+        self.read_property_file_if_needed(ctx);
 
         egui::Window::new("ORCA Results")
             .open(&mut open)
@@ -195,6 +255,7 @@ impl OrcaViewApp {
                         ResultsTab::Frequencies,
                         format!("振动频率 ({})", res_state.result.vibrations.len()),
                     );
+                    ui.selectable_value(&mut res_state.tab, ResultsTab::Orbitals, "分子轨道");
                     ui.selectable_value(
                         &mut res_state.tab,
                         ResultsTab::Properties,
@@ -371,9 +432,28 @@ impl OrcaViewApp {
                                 });
                         }
                     }
+                    ResultsTab::Orbitals => {
+                        orbital_wanted = draw_orbital_tab(
+                            ui,
+                            res_state,
+                            cannot_plot.as_deref(),
+                            &mut self.show_surface_panel,
+                        );
+                    }
                     ResultsTab::Properties => {
                         if let Some(d) = res_state.result.dipole_debye {
                             ui.monospace(format!("偶极矩 (Dipole Magnitude): {d:.4} Debye"));
+                        }
+                        if let Some([x, y, z]) = res_state.result.dipole_vector_debye {
+                            ui.horizontal(|ui| {
+                                ui.monospace(format!("  ({x:.4}, {y:.4}, {z:.4})"));
+                                ui.checkbox(&mut res_state.show_dipole, "在画布画箭头")
+                                    .on_hover_text("由负电荷指向正电荷，1 Å 代表 1 Debye");
+                            });
+                        }
+                        if let Some(s2) = res_state.result.s_squared {
+                            let s = f64::from(self.structure.multiplicity.max(1) - 1) / 2.0;
+                            ui.monospace(format!("<S²> = {s2:.4}（纯自旋态 {:.4}）", s * (s + 1.0)));
                         }
                         if let Some(th) = &res_state.result.thermochemistry {
                             ui.add_space(4.0);
@@ -393,32 +473,40 @@ impl OrcaViewApp {
                         }
 
                         ui.separator();
-                        let charges = if !res_state.result.mulliken_charges.is_empty() {
-                            ("Mulliken", &res_state.result.mulliken_charges)
-                        } else {
-                            ("Löwdin", &res_state.result.loewdin_charges)
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} 原子电荷 ({})",
-                                    charges.0,
-                                    charges.1.len()
-                                ))
-                                .strong(),
-                            );
-                            if !charges.1.is_empty() {
-                                ui.checkbox(&mut res_state.show_charge_labels, "在 3D 画布标注电荷");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("原子电荷").strong());
+                            for (i, set) in res_state.charge_sets.iter().enumerate() {
+                                ui.selectable_value(&mut res_state.charge_set, i, &set.name);
+                            }
+                            let has_spin = res_state
+                                .charge_sets
+                                .get(res_state.charge_set)
+                                .is_some_and(|set| !set.spins.is_empty());
+                            if has_spin {
+                                ui.checkbox(&mut res_state.show_spin, "显示自旋布居");
+                            }
+                            if !res_state.charge_sets.is_empty() {
+                                ui.checkbox(&mut res_state.show_charge_labels, "在 3D 画布标注");
                             }
                         });
-                        if charges.1.is_empty() {
+                        match &res_state.property_file {
+                            PropertyFile::Reading(_) => {
+                                ui.small("正在通过 OPI 读取 property 文件…");
+                            }
+                            PropertyFile::Failed(err) => {
+                                ui.small(format!("仅使用 .out 中的数据：{err}"));
+                            }
+                            PropertyFile::NotRead | PropertyFile::Read => {}
+                        }
+                        let charges = res_state.atom_values();
+                        if charges.is_empty() {
                             ui.small("该输出文件未包含 Mulliken / Löwdin 原子电荷。");
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_salt("orca_charges_scroll")
                                 .max_height(130.0)
                                 .show(ui, |ui| {
-                                    for (idx, &q) in charges.1.iter().enumerate() {
+                                    for (idx, &q) in charges.iter().enumerate() {
                                         let sym = self
                                             .structure
                                             .atoms()
@@ -496,10 +584,14 @@ impl OrcaViewApp {
         if stop_vib_requested {
             self.stop_vibration_animation();
         }
+        if let Some(key) = orbital_wanted {
+            self.request_orbital(ctx, key);
+        }
         if let Some(idx) = frame_to_select {
             self.select_result_frame(idx);
         }
         if let Some(mode_idx) = start_vib_mode {
+            self.hide_orbital();
             if let Some(res_state) = self.orca_results.as_mut() {
                 res_state.selected_mode = Some(mode_idx);
                 res_state.playing_vibration = true;
@@ -521,14 +613,7 @@ impl OrcaViewApp {
         if !res_state.show_charge_labels {
             return;
         }
-        let charges = if !res_state.result.mulliken_charges.is_empty() {
-            &res_state.result.mulliken_charges
-        } else {
-            &res_state.result.loewdin_charges
-        };
-        if charges.is_empty() {
-            return;
-        }
+        let charges = res_state.atom_values();
         let painter = ui.painter_at(rect);
         for (atom, &q) in self.structure.atoms().iter().zip(charges.iter()) {
             if let Some(pos) = self.project_to_screen(atom.position, rect) {
@@ -547,6 +632,27 @@ impl OrcaViewApp {
                     color,
                 );
             }
+        }
+    }
+}
+
+/// Arrow for the dipole moment, starting at the centre of the molecule.
+impl OrcaViewApp {
+    pub fn draw_dipole_overlay(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let Some(state) = self.orca_results.as_ref().filter(|s| s.show_dipole) else {
+            return;
+        };
+        let Some(dipole) = state.result.dipole_vector_debye else {
+            return;
+        };
+        let start = self.structure.centroid();
+        let end = start + Vec3::from_array(dipole.map(|v| v as f32));
+        if let (Some(a), Some(b)) = (
+            self.project_to_screen(start, rect),
+            self.project_to_screen(end, rect),
+        ) {
+            let stroke = egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(255, 210, 80));
+            ui.painter_at(rect).arrow(a, b - a, stroke);
         }
     }
 }

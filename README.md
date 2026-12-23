@@ -6,11 +6,23 @@
 ## 核心能力（纯 Rust 零外部计算软件依赖）
 
 - **3D 分子视口与蛋白分层渲染**：`wgpu` 解析球面着色 + 4x MSAA + 双/三/芳香多重键 + 蛋白卡通 Ribbon + 透明底/出版白底切换；按元素 / 链 / 残基 / 二级结构着色，水、氢、离子分别显隐，隐藏所选与仅显示所选不改变计算集合。
-- **分子建模与几何测量**：内坐标（键长/键角/二面角）拖动预览与单次撤销；元素/官能团/环系片段连接、一键自动补氢 (`+H`)、改键级与删原子；全分子键长/键角/二面角/原子键数统计表（支持复制 CSV）与 3D 画布实时固定标注。
-- **蛋白口袋与 QM/MM 分区**：支持选区表达式、邻域半径实时预览、QM/MM 归属与 Active/Fixed 四态独立控制、跨区共价键逐条定位与边界移动、ORCAFF 拓扑顺序核对。
+- **分子建模与几何测量**：内坐标（键长/键角/二面角）拖动预览与单次撤销；全部 118 种元素/官能团/环系片段连接、一键自动补氢 (`+H`)、改键级与删原子；全分子键长/键角/二面角/原子键数统计表（支持复制 CSV）与 3D 画布实时固定标注。
+- **蛋白口袋与 QM/MM 分区**：支持选区表达式、邻域半径实时预览、QM/MM 归属与 Active/Fixed 四态独立控制、跨区共价键逐条定位与边界移动、连接氢位置预览、命名选择集、ORCAFF 拓扑顺序核对。
 - **ORCA 原生 Job Setup 与结果查看**：支持 SP / Opt / Freq / OptTS / ZOOM-NEB-TS / Relaxed Scan / GOAT / `%compound` / QMMM，复合方法 (`-3c`) 自动联动基组，单核 `%maxcore` 总内存提醒，0-based 冻结/扫描坐标与独立任务目录导出；支持 `.inp` 导入、`.out` / `_trj.xyz` 能量曲线与 3D 简正振动动画。
 - **轨道等值面与双引擎出图**：支持 `.cube` 轨道/电子密度解析与 Surface Nets 半透明双色等值面；支持 **快速 GPU (4x MSAA)** 与 **多核 BVH 出版级光线追踪（阴影 + AO + PyMOL 风格轮廓描边 + 4×4 SSAA + 透明底 PNG）**。
 - **多格式文件与无损项目**：支持 `.xyz` / `.pdb` / `.cif` / `.mol2` / `.inp` / `.out` / `.cube` 及无损 `.orcaview.json` 项目保存与恢复（含着色方式与隐藏原子）；Windows 与 WSL 下打开 / 另存为调用系统原生文件对话框（`Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S`）。
+
+## 可选：Python 计算工具
+
+以下功能通过独立的 Python 进程完成，首次使用时才启动；没有 Python 时其余功能不受影响。
+
+- **Clean Geometry**（Tools 菜单）：RDKit MMFF94 / UFF 或 GFN2-xTB 预优化，候选结构以橙色线叠合显示，采用后可一步撤销。
+- **分子轨道**（Results → 分子轨道）：能级图、HOMO / LUMO、α / β 切换；点一个能级即调用 `orca_plot` 生成等值面。需要 `.gbw` 与 `.out` 在同一目录。
+- **更多原子电荷**（结果窗口的电荷页）：从 `.property.txt` 读取 Hirshfeld / CHELPG / MBIS。
+- **OPI 输入**（QM/MM 任务生成器）：由 ORCA Python Interface 生成 `%qmmm` 输入，预览、复制与导出为同一份文本。
+- **环境检测**（Help → Diagnostics）：填写 Python、ORCA、xTB 路径后点“保存并检测”，设置保存在 `~/.config/orcaview/settings.json`。xTB 留空时会使用 ORCA 自带的 `otool_xtb`。
+
+所需的包：`rdkit`（Clean Geometry）、`orca-pi`（OPI 输入、更多原子电荷）。画轨道只需要 ORCA。
 
 ## 目录结构
 
@@ -21,9 +33,9 @@ ORCAview/
 ├── DESIGN.md                   # 产品与交互设计稿
 ├── TODO.md                     # 分优先级开发待办与验收清单
 ├── crates/
-│   ├── orcaview-core/          # 纯 Rust 分子核心：拓扑、建模、内坐标与几何报告、QM/MM、ORCA Job/IO、Cube 等值面、项目存档
+│   ├── orcaview-core/          # 纯 Rust 分子核心：元素表、拓扑、建模、叠合、内坐标与几何报告、QM/MM、ORCA Job/IO、Cube 等值面、项目存档
 │   ├── orcaview-render/        # wgpu 3D 视口（解析球面/多重键/卡通/等值面）、无损 PNG 编码与 BVH 出版级光线追踪器
-│   ├── orcaview-worker/        # Rust ↔ Python 长度前缀 JSON+Binary Stdio 协议与任务版本校验
+│   ├── orcaview-worker/        # Python 工作进程的启动 / 取消 / 重启，长度前缀 JSON+Binary Stdio 协议
 │   └── orcaview-app/           # eframe/egui 桌面壳：菜单栏、工具栏、右键菜单、建模/几何/QM-MM/Job/结果/轨道/导出/诊断面板
 ├── python/
 │   └── orcaview_worker/        # 按需启动的 Python 工作进程（OPI / RDKit / xTB 适配层）
